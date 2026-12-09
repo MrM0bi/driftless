@@ -36,6 +36,16 @@ others. `--nudge-ms` SHALL shift every segment offset, and verification SHALL ex
 - **WHEN** the dub is muxed with `--nudge-ms 40`
 - **THEN** verification measures against +40 ms and passes
 
+### Requirement: Gaps are filled with the original audio
+
+Unless `--no-fill` is given, every gap SHALL carry the target's reference track, downmixed to the
+dub's layout, scaled by the measured dub/original level difference, with 10 ms crossfades; with
+`--no-fill` gaps SHALL be silent.
+
+#### Scenario: Donor starts later than the target
+- **WHEN** the target has 11 s of studio logos before the donor's first sample
+- **THEN** those 11 s of the new track carry the original audio
+
 ### Requirement: Placement is sample exact
 
 The new track SHALL be rendered on the target timeline: donor audio decoded on its container

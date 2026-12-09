@@ -49,6 +49,12 @@ A 15 s window every 10 s along the warped 1 kHz donor envelope, searched within 
 line. Sub-sample peak by parabolic interpolation. A probe is *confident* with r >= 0.25, peak ratio
 >= 1.15 and the peak not on the search edge. Typical precision on confident probes: under 1 ms.
 
+Probes the near search cannot place are searched again within ±300 s (`wide_margin`) and accepted
+only with r >= 0.35 and peak ratio >= 1.5, since a wide search has far more chances to hit noise.
+This finds scenes cut from or added to one release, and on Southpaw it found that the end credits
+run 6.8 s later in the German release (r ≈ 0.93 at +17.833 s), which the near search had matched
+to repetitive credits music one period off.
+
 ## 4. Fit
 
 - RANSAC on (target time, residual) of the confident probes, weighted by r, tolerance 30 ms, once
@@ -58,12 +64,27 @@ line. Sub-sample peak by parabolic interpolation. A probe is *confident* with r 
 - Segments: the time-ordered residuals are split into levels: a new level starts when at least
   2 consecutive confident probes agree within 8 ms and sit more than 15 ms from the current level.
   Isolated deviating probes are outliers. The level follows slow creep (median of its last 15 probes).
+- Pruning: a level whose stretch is explained better (by 0.05 mean correlation, 4 s windows) by a
+  neighbour's offset is merged into that neighbour; equal neighbours then join. This removes levels
+  locked onto repetitive music.
 - Step placement: between the last probe of one level and the first of the next, a 4 s window slides
   in 0.25 s steps; at each position the correlation under the old and new offset is compared and the
-  split maximising "old fits before, new fits after" wins.
-- Quiet cut: the step then moves to the quietest 300 ms of the dub (both sides of the splice) within
-  ±3 s, never past the probes that measured either offset, so a splice lands in a pause instead of
-  mid-word. The dub's envelope is decoded separately when the analysis ran on an anchor track.
+  split maximising "old fits before, new fits after" wins; a second pass with 1 s windows at 20 ms
+  refines it (precision about 0.1 s where the M&E stem is audible).
+- Steps are **not** snapped to picture cuts: on Southpaw the audio switches 0.65-0.9 s *before* the
+  nearest scene cut at most steps (J-cuts: the next shot's sound starts early), so a picture-snapped
+  splice would be wrong for most of a second.
+- Gaps: a forward jump larger than 0.5 s means the target has content the donor lacks (a scene cut
+  from the donor). Its length is the jump; its start maximises clear evidence (r > 0.1) for the old
+  offset before and the new one after, ignoring dialogue windows that hover around zero for both.
+  When several positions explain the evidence equally, the gap covers the whole range (the dub
+  plays only where its offset is proven) and a warning names the spot. Backward jumps (the donor has
+  extra content) are plain steps: the extra donor audio is skipped.
+- Lead and tail gaps: target time before the donor's first sample and after its last.
+- Quiet cut: a step (not a gap) then moves to the quietest 300 ms of the dub (both sides of the
+  splice) within ±0.5 s, never past the probes that measured either offset, so a splice lands in a
+  pause instead of mid-word. (±3 s, as remuxy uses, moved a Southpaw step 2.8 s, leaving 2.8 s 90 ms
+  off.) The dub's envelope is decoded separately when the analysis ran on an anchor track.
 
 ## 5. Render + mux
 
@@ -81,8 +102,10 @@ ffmpeg #2: target (-map 0 -map -0:d, -c copy) + PCM -> FLAC -> output.partial.mk
 - Exact stretch for `p/q`: `aresample=B, asetrate=B*p/q, aresample=<donor rate>` with `B` a multiple
   of `q` near 48 kHz, so all rates are integers and the ratio is exact. Non-standard factors fall back
   to `atempo`.
-- The router places samples on the target timeline (silence before the donor starts / after it ends)
-  and stops at the target's duration.
+- The router places samples on the target timeline and stops at the target's duration.
+- Gaps are filled with the target's reference track (a third ffmpeg decodes it onto the dub's
+  layout and rate), level-matched by the median dub/original level difference measured on the
+  envelopes where both play, with 10 ms crossfades. `--no-fill` leaves them silent.
 - All target streams are copied; data streams and embedded cover images are dropped (Matroska cannot
   hold the first, ffmpeg would turn the second into video tracks); `mov_text` subtitles become SRT;
   DVD/Blu-ray PCM becomes FLAC. Chapters and global metadata come from the target.

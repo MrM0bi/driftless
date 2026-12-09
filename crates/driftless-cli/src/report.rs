@@ -137,6 +137,13 @@ pub fn plan_lines(p: &Plan, d: &MediaInfo) -> Vec<String> {
             p.bitrate.as_ref().filter(|_| c != Codec::Flac).map(|b| format!(" {b}")).unwrap_or_default()
         ),
     };
+    if !p.gaps.is_empty() {
+        let what = if p.fill { format!("original audio ({:+.1} dB)", p.fill_gain_db) } else { "silence".to_string() };
+        l.push(format!("  gaps    {} filled with {what}:", p.gaps.len()));
+        for g in &p.gaps {
+            l.push(format!("          {} - {}  {:?} ({:.1} s)", hms(g.start), hms(g.end), g.kind, g.end - g.start));
+        }
+    }
     l.push(format!("  codec   {codec} ({})", p.codec_reason));
     l.push(format!("  output  {}", p.output.display()));
     l

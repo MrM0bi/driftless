@@ -141,6 +141,9 @@ struct TrackOpts {
     /// Manual adjustment in milliseconds on top of the measurement (positive delays the new track).
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     nudge_ms: f64,
+    /// Leave stretches without dub silent instead of filling them with the original audio.
+    #[arg(long)]
+    no_fill: bool,
 }
 
 #[derive(Args)]
@@ -290,6 +293,7 @@ fn plan_opts(c: &Common, t: TrackOpts) -> PlanOptions {
         sample_rate: Some(t.sample_rate),
         default: t.default,
         nudge: t.nudge_ms / 1000.0,
+        no_fill: t.no_fill,
     }
 }
 

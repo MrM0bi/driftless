@@ -33,11 +33,12 @@ stopped, partial file deleted); a second Ctrl-C exits at once.
 | `-o, --output` | `<target stem>.<lang>.mkv` next to the target | output (always Matroska) |
 | `--lang L` | donor tag, else guessed from the donor file name | any ISO 639 form or English name; stored as 639-2/B (`ger`) |
 | `--title T` | language name | track title |
-| `--codec C` | `auto` | `auto`: copy the donor packets when speed is 1, there is one segment and the offset is not negative, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
+| `--codec C` | `auto` | `auto`: copy the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
 | `--bitrate B` | ~96k per channel | lossy codecs only |
 | `--sample-rate N` | 48000 | re-encoded tracks; `0` keeps the donor's (Opus is always 48 kHz) |
 | `--default` | off | new track becomes the default audio track (only the default flag of the others is cleared) |
 | `--nudge-ms N` | 0 | manual shift on top of the measurement (positive delays the dub); verification expects it |
+| `--no-fill` | off | leave stretches without dub (before it starts, after it ends, scenes it lacks) silent instead of filling them with the target's original audio |
 
 ## mux
 
@@ -58,7 +59,7 @@ or result on the right, progress and log at the bottom.
 | Tab / Shift+Tab, ↑ / ↓ | move between fields |
 | typing, Backspace, Ctrl+U | edit text fields |
 | Enter on an empty path, F2 | browse (folders and media files only; the output field picks a folder) |
-| Enter / Space / ◂ ▸ | toggle or cycle (codec, default track, single offset) |
+| Enter / Space / ◂ ▸ | toggle or cycle (codec, default track, single offset, fill gaps) |
 | F5 | analyze |
 | F6 | mux + verify, after a confirmation |
 | F3 | chart: deviation from a single offset (ms) / raw offset curve (s) |
@@ -83,5 +84,6 @@ Option changes after an analysis re-plan instantly; only a new file or dub track
 `driftless-core` (`analyze::Analysis`, `plan::Plan`, `verify::Verification`,
 `pipeline::MuxResult`). Key fields: `analysis.speed` (`factor`, `exact {num, den}`),
 `analysis.offset`, `analysis.segments[]` (`start`, `end`, `offset`, `first_probe`, `last_probe`),
+`analysis.gaps[]` (`start`, `end`, `kind` lead/cut/tail, `uncertainty`), `analysis.fill_gain_db`,
 `analysis.probes[]` (`donor_time`, `target_time`, `offset`, `residual`, `segment_residual`, `r`,
 `confident`), `analysis.stats` / `linear_stats`, `plan.codec`, `plan.codec_reason`.

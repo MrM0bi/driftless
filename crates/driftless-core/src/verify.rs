@@ -96,7 +96,12 @@ pub fn verify(
     progress.stage("verifying: new track");
     let env_new = decode::envelope(tools, output, new_track, out.duration, None, progress)?;
     progress.stage("verifying: sync");
-    let opts = AnalyzeOptions { search_margin: 1.0, tolerance: threshold_ms / 1000.0, ..AnalyzeOptions::default() };
+    let opts = AnalyzeOptions {
+        search_margin: 1.0,
+        wide_margin: 0.0,
+        tolerance: threshold_ms / 1000.0,
+        ..AnalyzeOptions::default()
+    };
     let ft = detrend(&env_ref.data, 250);
     let fn_ = detrend(&env_new.data, 250);
     let mut probes = fine_probes(&ft, &fn_, 1.0, -expected_offset, &opts, progress);

@@ -44,11 +44,44 @@ and SHALL place each boundary by comparing short-window correlation under both o
 - **WHEN** the offset changes by 90 ms halfway through the film
 - **THEN** two segments are reported with their offsets and a boundary between the neighbouring probes
 
+### Requirement: Scenes cut or added are found
+
+Fine probes that cannot be placed within ±2 s of the coarse line SHALL be searched again within
+±300 s and accepted only with r >= 0.35 and peak ratio >= 1.5.
+
+#### Scenario: Donor lacks a scene
+- **WHEN** 20 s are missing from the donor
+- **THEN** the offset jumps forward by 20 s (/speed) and a `cut` gap of that length is reported
+
+#### Scenario: Donor has an extra scene
+- **WHEN** the donor carries 15 s the target lacks
+- **THEN** the offset steps back by 15 s (/speed) at the insertion point and no gap is reported
+
+### Requirement: False levels are pruned
+
+A level whose stretch correlates better (by 0.05) under a neighbouring level's offset SHALL be
+merged into that neighbour.
+
+#### Scenario: Repetitive credits music
+- **WHEN** a few probes lock onto music one period off between two segments with the same offset
+- **THEN** the result is one segment
+
+### Requirement: Gaps are placed safely
+
+A gap's start SHALL maximise clear evidence (r > 0.1) for the old offset before it and the new one
+after; when positions tie, the gap SHALL cover the whole tie range, record the uncertainty and warn
+when it exceeds 2 s. Lead and tail gaps SHALL cover target time before the donor's first and after
+its last sample.
+
+#### Scenario: Cut inside a dialogue scene
+- **WHEN** the audio cannot place a 20 s cut closer than ±14 s
+- **THEN** the gap spans the uncertain range and the warning names the spot
+
 ### Requirement: Steps are cut in quiet spots
 
-The system SHALL move each segment boundary to the quietest 300 ms of the dub track (measured on
-both sides of the splice) within ±3 s of the located step, without crossing the probes that
-measured either offset.
+The system SHALL move each step boundary (not gaps) to the quietest 300 ms of the dub track
+(measured on both sides of the splice) within ±0.5 s of the located step, without crossing the
+probes that measured either offset. Steps SHALL NOT be moved to picture cuts.
 
 #### Scenario: Step inside dialogue
 - **WHEN** the located step falls on speech and a pause lies within 3 s

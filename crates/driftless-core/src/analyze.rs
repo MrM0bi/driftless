@@ -17,7 +17,7 @@ use crate::xcorr::{self, Searcher};
 use crate::{Progress, Rational, Tools};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const COARSE_DECIM: usize = 10;
@@ -40,6 +40,9 @@ pub struct AnalyzeOptions {
     pub probe_window: f64,
     /// Fine search range around the coarse line (± seconds).
     pub search_margin: f64,
+    /// Second, wider search (± seconds) for probes the fine search could not place: finds scenes
+    /// cut from or added to one release. 0 disables it.
+    pub wide_margin: f64,
     /// Number of coarse windows per candidate, and their length (seconds).
     pub coarse_windows: usize,
     pub coarse_window: f64,
@@ -62,6 +65,7 @@ impl Default for AnalyzeOptions {
             probe_step: 10.0,
             probe_window: 15.0,
             search_margin: 2.0,
+            wide_margin: 300.0,
             coarse_windows: 24,
             coarse_window: 60.0,
             force_speed: None,
@@ -137,6 +141,31 @@ pub struct Segment {
     /// Target times of the first and last probe measured at this offset.
     pub first_probe: f64,
     pub last_probe: f64,
+    /// Where the audio says the step is (before moving it to a quiet spot or a picture cut).
+    pub located: f64,
+}
+
+/// Where the gap comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapKind {
+    /// Before the donor's first sample.
+    Lead,
+    /// Content the target has and the donor lacks (a scene cut from the donor).
+    Cut,
+    /// After the donor's last sample.
+    Tail,
+}
+
+/// A stretch of the target timeline the dub has no audio for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Gap {
+    pub start: f64,
+    pub end: f64,
+    pub kind: GapKind,
+    /// ± seconds the position is uncertain (little shared sound at the edges); 0 for lead/tail.
+    #[serde(default)]
+    pub uncertainty: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -160,6 +189,11 @@ pub struct Analysis {
     /// Residuals against the single linear model.
     pub linear_stats: ResidualStats,
     pub segments: Vec<Segment>,
+    /// Stretches without dub audio, longer than `GAP_MIN`.
+    pub gaps: Vec<Gap>,
+    /// Level of the dub relative to the target reference track (dB), measured where both play;
+    /// used to match the original audio filled into gaps.
+    pub fill_gain_db: f64,
     pub warnings: Vec<String>,
 }
 
@@ -305,15 +339,38 @@ pub fn analyze(
     }
     progress.stage("locating edit steps");
     let fd = if use_slope { warp(&detrend(&env_d.data, 250), speed.factor) } else { fd };
-    let mut segments = segments(&probes, offset, span, &ft, &fd);
+    let (mut segments, mut gaps) = segments(&probes, offset, span, &ft, &fd);
+    let env_dub = if dub == d_track {
+        env_d.clone()
+    } else {
+        progress.stage("decoding dub track");
+        decode::envelope(tools, &donor.path, dub, donor.duration, cache, progress)?
+    };
+    let dub_warped = warp(&env_dub.data, speed.factor);
     if segments.len() > 1 {
-        let env_dub = if dub == d_track {
-            env_d.clone()
-        } else {
-            progress.stage("decoding dub track");
-            decode::envelope(tools, &donor.path, dub, donor.duration, cache, progress)?
-        };
-        snap_to_quiet(&mut segments, &warp(&env_dub.data, speed.factor));
+        snap_to_quiet(&mut segments, &dub_warped);
+    }
+    // Lead and tail: target time before the donor's first / after its last sample.
+    if let Some(first) = segments.first() {
+        if first.offset > GAP_MIN {
+            gaps.insert(0, Gap { start: 0.0, end: first.offset, kind: GapKind::Lead, uncertainty: 0.0 });
+        }
+    }
+    if let Some(last) = segments.last() {
+        let end = env_dub.duration() / speed.factor + last.offset;
+        if span - end > GAP_MIN {
+            gaps.push(Gap { start: end, end: span, kind: GapKind::Tail, uncertainty: 0.0 });
+        }
+    }
+    let fill_gain_db = level_difference(&env_t.data, &dub_warped, &probes, &segments);
+    for g in gaps.iter().filter(|g| g.uncertainty > 2.0) {
+        warnings.push(format!(
+            "a cut scene near {:.0} s could only be placed to ±{:.0} s (little shared sound there): \
+             the original audio fills {:.0} s there; check it by ear",
+            g.start + g.uncertainty,
+            g.uncertainty,
+            g.end - g.start
+        ));
     }
     for p in probes.iter_mut() {
         p.segment_residual = p.target_time - (p.donor_time / speed.factor + segment_offset(&segments, p.target_time));
@@ -345,6 +402,8 @@ pub fn analyze(
         stats,
         linear_stats,
         segments,
+        gaps,
+        fill_gain_db,
         warnings,
     })
 }
@@ -406,6 +465,7 @@ pub(crate) fn fine_probes(
     let win = (o.probe_window * ENV_RATE) as usize;
     let step = (o.probe_step * ENV_RATE) as usize;
     let margin = (o.search_margin * ENV_RATE) as isize;
+    let wide = (o.wide_margin * ENV_RATE) as isize;
     let shift = (b0 * ENV_RATE).round() as isize;
     let starts: Vec<usize> = (0..fd.len().saturating_sub(win)).step_by(step.max(1)).collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
@@ -417,14 +477,35 @@ pub(crate) fn fine_probes(
                 progress.fraction(n as f64 / starts.len() as f64);
             }
             let expected = u as isize + shift;
-            let lo = (expected - margin).max(0) as usize;
-            let hi = ((expected + win as isize + margin).max(0) as usize).min(ft.len());
-            if hi <= lo || hi - lo < win + 20 {
-                return None;
-            }
-            let m = xcorr::find(&fd[u..u + win], &ft[lo..hi], 100)?;
-            let edge = m.lag < 1.0 || m.lag > (hi - lo - win) as f64 - 1.0;
-            let t_start = lo as f64 + m.lag;
+            let template = &fd[u..u + win];
+            // Search within ±margin of the expected position; `None` if out of range.
+            let search = |margin: isize| -> Option<(f64, xcorr::Match, bool)> {
+                let lo = (expected - margin).max(0) as usize;
+                let hi = ((expected + win as isize + margin).max(0) as usize).min(ft.len());
+                if hi <= lo || hi - lo < win + 20 {
+                    return None;
+                }
+                let m = xcorr::find(template, &ft[lo..hi], 100)?;
+                let edge = m.lag < 1.0 || m.lag > (hi - lo - win) as f64 - 1.0;
+                Some((lo as f64 + m.lag, m, edge))
+            };
+            let near = search(margin);
+            let good = |(_, m, edge): &(f64, xcorr::Match, bool)| !edge && m.r >= o.min_r && m.ratio() >= o.min_ratio;
+            let (t_start, m, confident) = match near {
+                Some(n) if good(&n) => (n.0, n.1, true),
+                _ => {
+                    // Not placeable near the line: maybe a scene was cut or added. A wide search
+                    // must clear stricter thresholds, since it has far more chances to find noise.
+                    let wide = (wide > margin).then(|| search(wide)).flatten();
+                    match wide {
+                        Some(w) if !w.2 && w.1.r >= WIDE_MIN_R && w.1.ratio() >= WIDE_MIN_RATIO => (w.0, w.1, true),
+                        _ => {
+                            let n = near.or(wide)?;
+                            (n.0, n.1, false)
+                        }
+                    }
+                }
+            };
             let target_time = (t_start + win as f64 / 2.0) / ENV_RATE;
             let donor_time = (u as f64 + win as f64 / 2.0) / ENV_RATE * speed;
             let probe = Probe {
@@ -435,7 +516,7 @@ pub(crate) fn fine_probes(
                 segment_residual: 0.0,
                 r: m.r,
                 ratio: m.ratio(),
-                confident: !edge && m.r >= o.min_r && m.ratio() >= o.min_ratio,
+                confident,
                 inlier: false,
             };
             progress.event(crate::Event::Probe(probe.clone()));
@@ -466,6 +547,15 @@ pub fn segment_offset(segs: &[Segment], t: f64) -> f64 {
     segs.iter().rev().find(|s| s.start <= t).or(segs.first()).map(|s| s.offset).unwrap_or(0.0)
 }
 
+/// Forward jumps longer than this become gaps filled from the original audio; shorter ones are
+/// spliced like any step.
+pub const GAP_MIN: f64 = 0.5;
+/// Half a fine probe window: how far an edit may lie outside the probes that measured it.
+const PROBE_HALF: f64 = 7.5;
+/// Acceptance for wide-search matches.
+const WIDE_MIN_R: f64 = 0.35;
+const WIDE_MIN_RATIO: f64 = 1.5;
+
 /// Smallest offset change treated as an edit step, and how closely the probes of a new level must
 /// agree with each other.
 const STEP_MIN: f64 = 0.015;
@@ -475,21 +565,41 @@ const BOUNDARY_WINDOW: f64 = 4.0;
 const BOUNDARY_STEP: f64 = 0.25;
 
 /// Group confident probes into constant-offset runs, then place each boundary where short-window
-/// correlation switches from favouring the previous offset to favouring the next.
-fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) -> Vec<Segment> {
+/// correlation switches from favouring the previous offset to favouring the next. A jump forward
+/// by more than `GAP_MIN` means the target has content the donor lacks: that stretch becomes a gap
+/// and the next segment starts after it.
+fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) -> (Vec<Segment>, Vec<Gap>) {
     let mut pts: Vec<(f64, f64)> = probes.iter().filter(|p| p.confident).map(|p| (p.target_time, p.residual)).collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let lv = fit::levels(&pts, STEP_MIN, STEP_AGREE, 2);
+    let lv = prune_levels(fit::levels(&pts, STEP_MIN, STEP_AGREE, 2), offset, ft, fd);
     let mut out: Vec<Segment> = Vec::new();
+    let mut gaps = Vec::new();
     for (i, l) in lv.iter().enumerate() {
-        let start = if i == 0 {
-            0.0
+        // (end of the previous segment, start of this one); they differ by a gap.
+        let (prev_end, start) = if i == 0 {
+            (0.0, 0.0)
         } else {
             let prev = &lv[i - 1];
-            locate_step(ft, fd, prev.last, l.first, offset + prev.level, offset + l.level)
+            let (a, b) = (offset + prev.level, offset + l.level);
+            let jump = b - a;
+            if jump > GAP_MIN {
+                // Probe times are window centres; the edit can sit up to half a window outside.
+                let half = PROBE_HALF;
+                let t0 = (prev.last - half).max(0.0);
+                let t1 = (l.first + half).min(span);
+                // An uncertain gap covers its whole uncertainty: the dub only plays where its
+                // offset is proven, the original audio (in sync by definition) fills the rest.
+                let (cut, uncertainty) = locate_gap(ft, fd, t0, t1, a, b, jump);
+                let (g0, g1) = ((cut - uncertainty).max(0.0), (cut + jump + uncertainty).min(span));
+                gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty });
+                (g0, g1)
+            } else {
+                let t = locate_step(ft, fd, prev.last, l.first, a, b);
+                (t, t)
+            }
         };
         if let Some(last) = out.last_mut() {
-            last.end = start;
+            last.end = prev_end;
         }
         out.push(Segment {
             start,
@@ -498,15 +608,95 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
             probes: l.count,
             first_probe: l.first,
             last_probe: l.last,
+            located: start,
         });
     }
-    out
+    (out, gaps)
+}
+
+/// Drop levels whose own offset explains their stretch worse than a neighbour's offset does
+/// (a few probes locked onto repetitive music one period off), then merge equal neighbours.
+fn prune_levels(mut lv: Vec<fit::Level>, offset: f64, ft: &[f32], fd: &[f32]) -> Vec<fit::Level> {
+    // Mean 4 s correlation over the level's probe span with the donor at offset `o`.
+    let fit_at = |l: &fit::Level, o: f64| -> f64 {
+        let n = ((l.last - l.first) / 2.0).ceil().max(1.0) as usize;
+        let v: Vec<f64> = (0..=n)
+            .filter_map(|k| local_corr(ft, fd, l.first + (l.last - l.first) * k as f64 / n as f64, o, BOUNDARY_WINDOW))
+            .collect();
+        if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
+    };
+    loop {
+        let mut removed = false;
+        for i in 0..lv.len() {
+            let own = fit_at(&lv[i], offset + lv[i].level);
+            let best = [i.checked_sub(1), (i + 1 < lv.len()).then_some(i + 1)]
+                .into_iter()
+                .flatten()
+                .map(|j| (j, fit_at(&lv[i], offset + lv[j].level)))
+                .filter(|(_, v)| v.is_finite())
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((j, other)) = best {
+                if own.is_finite() && other > own + 0.05 {
+                    let l = lv.remove(i);
+                    let j = if j > i { j - 1 } else { j };
+                    lv[j].first = lv[j].first.min(l.first);
+                    lv[j].last = lv[j].last.max(l.last);
+                    lv[j].count += l.count;
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        // Neighbours left with (nearly) the same offset become one level.
+        let mut k = 1;
+        while k < lv.len() {
+            if (lv[k].level - lv[k - 1].level).abs() <= STEP_MIN {
+                let l = lv.remove(k);
+                let p = &mut lv[k - 1];
+                p.level = (p.level * p.count as f64 + l.level * l.count as f64) / (p.count + l.count) as f64;
+                p.last = l.last;
+                p.count += l.count;
+            } else {
+                k += 1;
+            }
+        }
+        if !removed {
+            return lv;
+        }
+    }
+}
+
+/// Median level difference dub minus target (dB) over the confident probes, from the envelopes
+/// (`dub` warped onto the target time scale), clamped to a sane range.
+fn level_difference(target: &[f32], dub: &[f32], probes: &[Probe], segs: &[Segment]) -> f64 {
+    let energy = |x: &[f32], c: f64| -> Option<f64> {
+        let (lo, hi) = (((c - PROBE_HALF) * ENV_RATE) as isize, ((c + PROBE_HALF) * ENV_RATE) as isize);
+        if lo < 0 || hi as usize > x.len() {
+            return None;
+        }
+        Some(x[lo as usize..hi as usize].iter().map(|&v| (v as f64).exp()).sum::<f64>())
+    };
+    let mut d: Vec<f64> = probes
+        .iter()
+        .filter(|p| p.confident)
+        .filter_map(|p| {
+            let t = p.target_time;
+            let et = energy(target, t)?;
+            let ed = energy(dub, t - segment_offset(segs, t))?;
+            (et > 0.0 && ed > 0.0).then(|| 10.0 * (ed / et).log10())
+        })
+        .collect();
+    if d.is_empty() {
+        return 0.0;
+    }
+    d.sort_by(f64::total_cmp);
+    d[d.len() / 2].clamp(-20.0, 12.0)
 }
 
 /// Pearson correlation of target and warped donor features over `[t - w/2, t + w/2]` when the
 /// donor is placed with offset `off` (target index = donor index + off).
-fn local_corr(ft: &[f32], fd: &[f32], t: f64, off: f64) -> Option<f64> {
-    let h = (BOUNDARY_WINDOW / 2.0 * ENV_RATE) as isize;
+fn local_corr(ft: &[f32], fd: &[f32], t: f64, off: f64, window: f64) -> Option<f64> {
+    let h = (window / 2.0 * ENV_RATE) as isize;
     let i = (t * ENV_RATE) as isize;
     let o = (off * ENV_RATE).round() as isize;
     if i - h < 0 || i + h > ft.len() as isize || i - h - o < 0 || i + h - o > fd.len() as isize {
@@ -526,14 +716,22 @@ fn local_corr(ft: &[f32], fd: &[f32], t: f64, off: f64) -> Option<f64> {
     (saa > 1e-9 && sbb > 1e-9).then(|| sab / (saa * sbb).sqrt())
 }
 
-/// Best split point in `[t0, t1]` between offsets `a` (before) and `b` (after).
+/// Step in `[t0, t1]` between offsets `a` (before) and `b` (after): a coarse pass with
+/// `BOUNDARY_WINDOW` windows, then a fine pass with 1 s windows at 20 ms around it.
 fn locate_step(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64) -> f64 {
-    let n = ((t1 - t0) / BOUNDARY_STEP).ceil().max(1.0) as usize;
+    let coarse = split(ft, fd, t0, t1, a, b, BOUNDARY_WINDOW, BOUNDARY_STEP);
+    split(ft, fd, (coarse - 1.5).max(t0), (coarse + 1.5).min(t1), a, b, 1.0, 0.02)
+}
+
+/// Split maximising "a fits before, b fits after" on a grid of `step` with windows of `window`.
+#[allow(clippy::too_many_arguments)]
+fn split(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64, window: f64, step: f64) -> f64 {
+    let n = ((t1 - t0) / step).ceil().max(1.0) as usize;
     let ts: Vec<f64> = (0..=n).map(|k| t0 + (t1 - t0) * k as f64 / n as f64).collect();
     // d > 0: offset `a` fits better at that time.
     let d: Vec<f64> = ts
         .iter()
-        .map(|&t| match (local_corr(ft, fd, t, a), local_corr(ft, fd, t, b)) {
+        .map(|&t| match (local_corr(ft, fd, t, a, window), local_corr(ft, fd, t, b, window)) {
             (Some(x), Some(y)) => x - y,
             _ => 0.0,
         })
@@ -560,8 +758,55 @@ fn locate_step(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64) -> f64 
     }
 }
 
+/// Correlation a window must reach to count as evidence when placing a gap; dialogue scenes
+/// hover around zero (even slightly negative) for either offset and must not steer the result.
+const GAP_EVIDENCE: f64 = 0.1;
+
+/// Start of a `gap`-second stretch of target content between offset `a` (before) and `b` (after),
+/// maximising clear evidence for `a` before it and for `b` after it. Positions that explain the
+/// evidence equally well form an interval; its middle is returned with half its width as the
+/// uncertainty.
+fn locate_gap(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64, gap: f64) -> (f64, f64) {
+    let (c, u) = gap_pass(ft, fd, t0, t1, a, b, gap, BOUNDARY_WINDOW, BOUNDARY_STEP);
+    if u > 5.0 {
+        return (c, u);
+    }
+    // Clear evidence: refine with 1 s windows.
+    let (f0, f1) = ((c - u - 1.5).max(t0), (c + u + gap + 1.5).min(t1));
+    gap_pass(ft, fd, f0, f1, a, b, gap, 1.0, 0.02)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gap_pass(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64, gap: f64, window: f64, step: f64) -> (f64, f64) {
+    let n = ((t1 - t0) / step).ceil().max(1.0) as usize;
+    let ts: Vec<f64> = (0..=n).map(|k| t0 + (t1 - t0) * k as f64 / n as f64).collect();
+    let ev = |o: f64| -> Vec<f64> {
+        ts.iter().map(|&t| local_corr(ft, fd, t, o, window).map_or(0.0, |c| (c - GAP_EVIDENCE).max(0.0))).collect()
+    };
+    let (ea, eb) = (ev(a), ev(b));
+    // pa[k] = evidence for a before grid k; sb[j] = evidence for b from grid j on.
+    let mut pa = vec![0.0; ts.len() + 1];
+    for i in 0..ts.len() {
+        pa[i + 1] = pa[i] + ea[i];
+    }
+    let mut sb = vec![0.0; ts.len() + 1];
+    for i in (0..ts.len()).rev() {
+        sb[i] = sb[i + 1] + eb[i];
+    }
+    let scores: Vec<(f64, f64)> = (0..ts.len())
+        .take_while(|&k| ts[k] + gap <= t1)
+        .map(|k| (ts[k], pa[k] + sb[ts.partition_point(|&t| t < ts[k] + gap - 1e-9)]))
+        .collect();
+    let Some(best) = scores.iter().map(|s| s.1).max_by(f64::total_cmp) else {
+        return ((t0 + t1 - gap) / 2.0, (t1 - t0 - gap).max(0.0) / 2.0);
+    };
+    let tie: Vec<f64> = scores.iter().filter(|s| s.1 >= best * 0.97 - 1e-9).map(|s| s.0).collect();
+    let (lo, hi) = (tie[0], tie[tie.len() - 1]);
+    ((lo + hi) / 2.0, (hi - lo) / 2.0)
+}
+
 /// How far (seconds) a step may move to reach a quiet point, and the quiet window length.
-const SNAP_RANGE: f64 = 3.0;
+const SNAP_RANGE: f64 = 0.5;
 const SNAP_WINDOW: f64 = 0.3;
 
 /// Move each step to the quietest `SNAP_WINDOW` of the dub within `SNAP_RANGE` (bounded by the
@@ -579,6 +824,9 @@ fn snap_to_quiet(segs: &mut [Segment], dub: &[f32]) {
     };
     for i in 1..segs.len() {
         let (a, b) = (segs[i - 1].offset, segs[i].offset);
+        if b - a > GAP_MIN {
+            continue; // a gap boundary: content edges, filled from the original
+        }
         let lo = (segs[i].start - SNAP_RANGE).max(segs[i - 1].last_probe);
         let hi = (segs[i].start + SNAP_RANGE).min(segs[i].first_probe);
         let mut best: Option<(f64, f64)> = None;
@@ -597,5 +845,40 @@ fn snap_to_quiet(segs: &mut [Segment], dub: &[f32]) {
             segs[i].start = t;
             segs[i - 1].end = t;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize) -> Vec<f32> {
+        let mut s = 12345u64;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locates_a_cut_scene_as_a_gap() {
+        // The donor lacks target seconds 40..45: offset 0 before, +5 after, a 5 s gap at 40.
+        let ft = noise(100_000);
+        let fd: Vec<f32> = ft[..40_000].iter().chain(&ft[45_000..]).copied().collect();
+        let (cut, unc) = locate_gap(&ft, &fd, 30.0, 60.0, 0.0, 5.0, 5.0);
+        assert!(unc < 0.6, "uncertainty {unc}");
+        assert!((cut - 40.0).abs() < 0.2, "cut at {cut}");
+    }
+
+    #[test]
+    fn locates_an_inserted_scene_as_a_step() {
+        // The donor has 3 s extra at target second 50: offset 0 before, -3 after.
+        let ft = noise(100_000);
+        let extra = noise(3_000).iter().map(|x| x * 0.7).collect::<Vec<_>>();
+        let fd: Vec<f32> = ft[..50_000].iter().chain(&extra).chain(&ft[50_000..]).copied().collect();
+        let step = locate_step(&ft, &fd, 40.0, 60.0, 0.0, -3.0);
+        assert!((step - 50.0).abs() < 0.1, "step at {step}");
     }
 }

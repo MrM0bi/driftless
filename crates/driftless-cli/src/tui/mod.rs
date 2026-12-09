@@ -30,10 +30,11 @@ pub enum Field {
     Nudge,
     Default,
     Linear,
+    Fill,
     Threshold,
 }
 
-const FIELDS: [Field; 10] = [
+const FIELDS: [Field; 11] = [
     Field::Target,
     Field::Donor,
     Field::Output,
@@ -43,6 +44,7 @@ const FIELDS: [Field; 10] = [
     Field::Nudge,
     Field::Default,
     Field::Linear,
+    Field::Fill,
     Field::Threshold,
 ];
 
@@ -113,6 +115,7 @@ pub struct App {
     pub nudge: String,
     pub default: bool,
     pub linear: bool,
+    pub fill: bool,
     pub threshold: String,
     pub target_info: Option<Result<MediaInfo, String>>,
     pub donor_info: Option<Result<MediaInfo, String>>,
@@ -187,6 +190,7 @@ impl App {
             nudge: "0".into(),
             default: false,
             linear: false,
+            fill: true,
             threshold: "40".into(),
             target_info: None,
             donor_info: None,
@@ -282,6 +286,7 @@ impl App {
             sample_rate: None,
             default: self.default,
             nudge: nudge / 1000.0,
+            no_fill: !self.fill,
         })
     }
 
@@ -521,6 +526,10 @@ impl App {
             }
             (Field::Linear, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.linear = !self.linear;
+                self.replan();
+            }
+            (Field::Fill, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.fill = !self.fill;
                 self.replan();
             }
             (Field::Target | Field::Donor | Field::Output, KeyCode::Enter)

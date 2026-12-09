@@ -5,7 +5,7 @@
 | 1 | core + CLI: offset, speed (fps-derived candidates, measured), mux, verify; `analyze`/`mux`/`verify` | done |
 | 1+ | ideas merged from the surveyed tools (below) | done |
 | 2 | TUI (ratatui): file picking, progress, live offset plot, options, confirm before mux, verification view, cancel | done |
-| 3 | different edits: frame-accurate step placement (scene cuts), gap filling with original audio, cuts longer than ±2 s | next |
+| 3 | different edits: wide search (scenes cut or added, up to ±5 min), gap filling with original audio, two-pass step location, pruning of false levels | done |
 | 4 | Windows GUI (egui/eframe, single .exe): waveform/offset view, manual nudge, listen | open |
 
 ## Merged from the surveyed tools
@@ -20,16 +20,17 @@
 | Bit-identical proof of copied streams | EternalDub | `verify::integrity` |
 | Default-track option, dotfile partial, cover art and disc PCM handling | remuxy | `mux.rs` |
 | Manual nudge, verification expecting it | remuxy (`--offset`), EternalDub | `--nudge-ms` |
+| Original audio where the dub lacks a stretch, level-matched | EternalDub | gaps, `mux::route` |
 | Audio-only donors | remuxy, EternalDub | works through the same pipeline |
 | Self-verification, failed output never left behind | dubmux, remuxy | `pipeline.rs` |
 | TUI layout: files with one-line summaries, options, progress, log, cancel | remuxy | `tui/` |
 
 ## Open ideas
 
-- **Gap filling** (EternalDub): where the dub lacks content (cut scenes, the logo before the dub
-  starts), insert the target's original audio, level-matched, instead of silence.
-- **Video-checked splices** (EternalDub, avsync): place large splices on the exact frame of a scene
-  cut, using the donor's video when it has one.
+- **Video-checked gaps** (EternalDub, avsync): a cut scene usually starts and ends on picture cuts
+  exactly the gap length apart; matching the donor's video (when it has one) to the target's could
+  place uncertain gaps frame-accurately. Picture-snapping small steps is wrong (J-cuts, see
+  `docs/algorithm.md`).
 - **Batch mode for seasons** (dubmux): pair files by `SxxEyy`, skip episodes that already have the
   language, `--dry-run` pairing first.
 - **Interleave check** (remuxy, EternalDub): confirm the new track is written near its video in the

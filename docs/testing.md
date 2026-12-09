@@ -34,8 +34,13 @@ steps. Measured (Dec 2026):
 | 1:25 - 1:38 | +11.007 s |
 | 1:38 - 1:40 | +10.935 s |
 | 1:40 - 1:45 | +11.007 s |
-| 1:45 - 2:00 | +11.031 s |
-| 2:00 - end (credits) | +11.440 s |
+| 1:45 - 1:59:43 | +11.031 s |
+| 1:59:50 - end (credits) | +17.833 s |
+
+The first 11 s (logos before the German release starts) and the 6.8 s before the credits (content
+the German release lacks) are gaps filled with the original audio. Until phase 3 the credits were
+measured at +11.440 s from four probes locked onto repetitive music; the wide search found the real
+offset (r ≈ 0.93 throughout the credits) and pruning removed the false level.
 
 Segmented residual: median 0.4 ms, p95 5 ms. A single offset leaves 57 % of probes outside 30 ms.
 
@@ -52,6 +57,18 @@ median was a constant 21 ms, which verification rejected); the new track is the 
 An audio-only donor (`Southpaw_DE.m4a`, the DE track stream-copied out of the MP4) gives the same
 speed, segments and residuals; the language is still guessed from the file name.
 
+### Synthetic edits (ground truth exact)
+
+`synthetic_cut_and_insert_are_found` builds a donor from `Southpaw_DE.mp4` with 20 s removed at
+donor 30:00 and 15 s of pink noise inserted at donor 66:40, then analyzes it:
+
+- forward jump +19.972 s (20 s / 1.001); the cut lies in a dialogue scene where neither offset
+  correlates, so it can only be placed to ±14 s: the gap covers 29:43-30:31 (true 30:09-30:29) and a
+  warning names it;
+- backward step at 4007.05 s (expected 4007.06 s);
+- end to end: **PASS**, median 0.2 ms, p95 4.6 ms; inside the gap the new track matches the original
+  at r = 1.00.
+
 ### Set 2: The Wild Robot (reverse direction)
 
 | File | Role | Facts |
@@ -62,6 +79,7 @@ speed, segments and residuals; the language is still guessed from the file name.
 The frame rates suggest slowing the donor by 1000/1001, but **the audio runs at the target's speed**:
 speed 1 wins the coarse search 21/24 vs 1/24, and a constant offset of **-0.025 s** fits the whole
 runtime (p95 residual 0.6 ms). The donor's video was re-timed to 24 fps without touching its audio.
+The donor ends 5.6 s before the target; that tail is filled with the original audio.
 
 End to end: **PASS**, 99 % of 394 confident probes within 40 ms, median 0.2 ms, p95 0.4 ms (three
 low-correlation outlier probes, worst 273 ms at r 0.30).

@@ -184,6 +184,25 @@ pub fn render(
         .context("failed to start ffmpeg (mux)")?;
     let mux_err = drain_stderr(&mut mux);
 
+    // Original audio for the gaps: the target's reference track on the dub's layout and rate.
+    let mut filler = if plan.fill {
+        let mut c = tools
+            .ffmpeg()
+            .arg("-i")
+            .arg(&target.path)
+            .args(["-map", &format!("0:a:{}", plan.target_ref_track), "-vn", "-sn", "-dn"])
+            .args(["-af", "aresample=async=1:first_pts=0"])
+            .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to start ffmpeg (fill decode)")?;
+        let out = c.stdout.take();
+        Some((c, out))
+    } else {
+        None
+    };
     let routed = route(
         plan,
         rate,
@@ -191,9 +210,14 @@ pub fn render(
         target.duration,
         encoder_delay(plan.codec),
         dec.stdout.take().unwrap(),
+        filler.as_mut().and_then(|f| f.1.take()),
         mux.stdin.take().unwrap(),
         progress,
     );
+    if let Some((mut c, _)) = filler {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     // Routing stops at the end of the target timeline; a donor with audio left gets cut off.
     let reached_eof = matches!(routed, Ok(true));
     if !reached_eof {
@@ -285,6 +309,7 @@ fn route(
     duration: f64,
     skip: i64,
     src: impl Read,
+    fill: Option<impl Read>,
     dst: impl Write,
     progress: &dyn Progress,
 ) -> Result<bool> {
@@ -298,22 +323,51 @@ fn route(
     }
     let xf = ((CROSSFADE * r) as i64).max(1);
     let mut src = Source::new(src, ch, (KEEP_BACK * r) as i64);
+    let mut fill = fill.map(|f| Source::new(f, ch, (KEEP_BACK * r) as i64));
+    let gain = 10f32.powf(plan.fill_gain_db as f32 / 20.0);
+    let gaps: Vec<(i64, i64)> =
+        plan.gaps.iter().map(|g| ((g.start * r).round() as i64, (g.end * r).round() as i64)).collect();
     let mut out = BufWriter::with_capacity(1 << 20, dst);
     let mut frame = vec![0f32; ch];
     let mut a = vec![0f32; ch];
+    let mut f = vec![0f32; ch];
     let mut seg = 0usize;
+    let mut gi = 0usize;
     let mut bytes = Vec::with_capacity(ch * 4);
     for n in skip.min(total)..total {
         while seg + 1 < segs.len() && n >= segs[seg + 1].0 {
             seg += 1;
         }
-        src.read_frame(n - segs[seg].1, &mut frame)?;
+        while gi < gaps.len() && n >= gaps[gi].1 {
+            gi += 1;
+        }
+        let in_gap = gi < gaps.len() && n >= gaps[gi].0;
+        // Near the end of a gap the dub fades in with the segment that starts there.
+        let off = match segs.get(seg + 1) {
+            Some(next) if in_gap && next.0 == gaps[gi].1 && 2 * n >= gaps[gi].0 + gaps[gi].1 => next.1,
+            _ => segs[seg].1,
+        };
+        src.read_frame(n - off, &mut frame)?;
         // Crossfade from the previous segment over the first `xf` frames of a new one.
-        if seg > 0 && n - segs[seg].0 < xf {
+        let after_gap = gaps.iter().any(|g| g.1 == segs[seg].0);
+        if seg > 0 && n - segs[seg].0 < xf && off == segs[seg].1 && !after_gap {
             src.read_frame(n - segs[seg - 1].1, &mut a)?;
             let w = (n - segs[seg].0) as f32 / xf as f32;
             for (f, x) in frame.iter_mut().zip(&a) {
                 *f = *f * w + *x * (1.0 - w);
+            }
+        }
+        if in_gap {
+            let (gs, ge) = gaps[gi];
+            // Weight of the gap content: ramps over `xf` at both edges (none at the file start).
+            let w = (((n - gs) as f32 / xf as f32).min((ge - n) as f32 / xf as f32)).clamp(0.0, 1.0);
+            let w = if gs <= skip { ((ge - n) as f32 / xf as f32).clamp(0.0, 1.0) } else { w };
+            match fill.as_mut() {
+                Some(fs) => fs.read_frame(n, &mut f)?,
+                None => f.fill(0.0),
+            }
+            for (x, y) in frame.iter_mut().zip(&f) {
+                *x = (*x * (1.0 - w) + y * gain * w).clamp(-1.0, 1.0);
             }
         }
         bytes.clear();
@@ -353,6 +407,12 @@ impl<R: Read> Source<R> {
     /// Frame `m` of the stretched donor, silence outside its range.
     fn read_frame(&mut self, m: i64, out: &mut [f32]) -> Result<()> {
         while !self.eof && m >= self.base + self.frames() {
+            // Reading far ahead (e.g. to a gap an hour in): drop what is already behind.
+            let behind = (m - self.keep - self.base).min(self.frames());
+            if behind > self.keep {
+                self.buf.drain(..behind as usize * self.ch);
+                self.base += behind;
+            }
             self.fill()?;
         }
         if m < self.base || m >= self.base + self.frames() {
@@ -406,6 +466,42 @@ mod tests {
     }
 
     #[test]
+    fn fills_gaps_with_original_audio() {
+        use crate::analyze::{Gap, GapKind};
+        // Dub counts 0.000, 0.001, ...; original 0.5 + n/1000. Offset jumps +5 frames at 10:
+        // frames 5..10 have no dub and take the original.
+        let v = |base: f32| -> Vec<u8> { (0..100).flat_map(|i| (base + i as f32 / 1000.0).to_le_bytes()).collect() };
+        let (src, orig) = (v(0.0), v(0.5));
+        let plan = Plan {
+            target: "t".into(),
+            donor: "d".into(),
+            donor_track: 0,
+            target_ref_track: 0,
+            speed: Speed::ONE,
+            segments: vec![PlanSegment { start: 0.0, offset: 0.0 }, PlanSegment { start: 10.0, offset: 5.0 }],
+            language: None,
+            title: None,
+            output: "o".into(),
+            codec: Codec::Flac,
+            codec_reason: String::new(),
+            bitrate: None,
+            sample_rate: 1,
+            default: false,
+            nudge: 0.0,
+            gaps: vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0 }],
+            fill: true,
+            fill_gain_db: 0.0,
+        };
+        let mut out = Vec::new();
+        route(&plan, 1, 1, 13.0, 0, &src[..], Some(&orig[..]), &mut out, &crate::progress::Silent).unwrap();
+        let got: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let want = [0.000, 0.001, 0.002, 0.003, 0.004, 0.005, 0.506, 0.507, 0.508, 0.509, 0.005, 0.006, 0.007];
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() < 1e-6, "frame {i}: {g} != {w}");
+        }
+    }
+
+    #[test]
     fn routes_segments_with_offsets() {
         // Mono source counting 0..100; offset +2 frames, then -3 frames from frame 10.
         let src: Vec<u8> = (0..100).flat_map(|i| (i as f32).to_le_bytes()).collect();
@@ -425,9 +521,12 @@ mod tests {
             sample_rate: 1,
             default: false,
             nudge: 0.0,
+            gaps: vec![],
+            fill: false,
+            fill_gain_db: 0.0,
         };
         let mut out = Vec::new();
-        route(&plan, 1, 1, 14.0, 0, &src[..], &mut out, &crate::progress::Silent).unwrap();
+        route(&plan, 1, 1, 14.0, 0, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
         let v: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         assert_eq!(&v[..4], &[0.0, 0.0, 0.0, 1.0]);
         assert_eq!(v[9], 7.0);

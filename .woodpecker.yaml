@@ -1,6 +1,6 @@
 # driftless CI: Woodpecker.
-# PRs and pushes to main: fmt, clippy, tests (Linux) and a Windows cross-build (x86_64-pc-windows-gnu,
-# mingw) so the code keeps compiling for Windows. PRs additionally: conventional PR title.
+# PRs and pushes to main: fmt, clippy, tests (Linux) and a Windows type-check (x86_64-pc-windows-gnu)
+# so the code keeps compiling for Windows. PRs additionally: conventional PR title.
 # No release automation yet (docs/implementation-checklist.md, phase 5).
 
 when:
@@ -11,9 +11,14 @@ when:
 variables:
   - &rust rust:1
   # Registry and build output live in the workspace so later steps reuse what earlier ones fetched.
+  # CI builds are throwaway: no debuginfo, no incremental, and dependencies at opt-level 0 (the
+  # workspace's opt-level 3 for dependencies only pays off when analysing real media locally).
   - &env
     CARGO_HOME: .cargo
     CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: "0"
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_TEST_DEBUG: "0"
 
 steps:
   fetch:
@@ -32,11 +37,11 @@ steps:
 
   clippy:
     image: *rust
-    depends_on: [fetch]
+    depends_on: [fmt]
     environment: *env
     commands:
       - rustup component add clippy
-      - cargo clippy --locked --all-targets -- -D warnings
+      - cargo clippy --locked --all-targets --config 'profile.dev.package."*".opt-level=0' -- -D warnings
 
   test:
     image: *rust
@@ -44,22 +49,22 @@ steps:
     depends_on: [clippy]
     environment: *env
     commands:
-      - cargo test --locked
+      - cargo test --locked --config 'profile.dev.package."*".opt-level=0'
 
   windows:
     image: *rust
-    depends_on: [fetch]
+    # Sequential: parallel steps sharing CARGO_HOME stalled on cargo's file locks (an hour, PR #3).
+    depends_on: [test]
+    # Type-checks the Windows target (clippy, no codegen); a release .exe comes with release automation.
     environment:
       CARGO_HOME: .cargo
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: target-windows
     commands:
-      - apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
       - rustup target add x86_64-pc-windows-gnu
       - rustup component add clippy
       - cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-      - cargo build --locked --release --target x86_64-pc-windows-gnu -p driftless-cli
-      - ls -l target-windows/x86_64-pc-windows-gnu/release/driftless.exe
 
   pr-title:
     image: alpine

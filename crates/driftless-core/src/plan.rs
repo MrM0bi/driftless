@@ -133,6 +133,8 @@ pub struct PlanOptions {
     pub default: bool,
     /// Manual adjustment added to every offset (seconds; positive delays the new track).
     pub nudge: f64,
+    /// Leave gaps silent instead of filling them with the target's original audio.
+    pub no_fill: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +160,12 @@ pub struct Plan {
     pub sample_rate: u32,
     pub default: bool,
     pub nudge: f64,
+    /// Stretches without dub audio (already shifted by the nudge).
+    pub gaps: Vec<crate::analyze::Gap>,
+    /// Fill the gaps with the target's reference track (else silence).
+    pub fill: bool,
+    /// Gain applied to the filled original audio to match the dub's level.
+    pub fill_gain_db: f64,
 }
 
 impl Plan {
@@ -202,18 +210,38 @@ impl Plan {
         for s in segments.iter_mut() {
             s.offset += o.nudge;
         }
-        let copy_ok = a.speed.is_one() && segments.len() == 1 && segments[0].offset >= 0.0;
+        let mut gaps = a.gaps.clone();
+        for g in gaps.iter_mut() {
+            use crate::analyze::GapKind;
+            // The nudge moves the dub, so its lead/tail/cut edges move with it.
+            match g.kind {
+                GapKind::Lead => g.end += o.nudge,
+                GapKind::Tail => g.start += o.nudge,
+                GapKind::Cut => {
+                    g.start += o.nudge;
+                    g.end += o.nudge;
+                }
+            }
+            g.start = g.start.max(0.0);
+        }
+        gaps.retain(|g| g.end - g.start > crate::analyze::GAP_MIN);
+        let fill = !o.no_fill && !gaps.is_empty();
+        let copy_ok = a.speed.is_one() && segments.len() == 1 && segments[0].offset >= 0.0 && !fill;
         let copyable = COPYABLE.contains(&ds.codec.as_str());
         let (codec, codec_reason) = match o.codec {
             Some(Codec::Copy) if !copyable => bail!("{} audio cannot be stream-copied into Matroska", ds.codec),
             Some(Codec::Copy) if !copy_ok => {
-                bail!("copy needs speed 1, one segment and a non-negative offset; use flac or another codec")
+                bail!(
+                    "copy needs speed 1, one segment, a non-negative offset and no gap filling \
+                     (--no-fill); use flac or another codec"
+                )
             }
             Some(c) => (c, "chosen".to_string()),
             None if copy_ok && copyable => (Codec::Copy, "no stretch or splice needed: original packets kept".into()),
             None if !copyable => (Codec::Flac, format!("{} cannot be copied into Matroska", ds.codec)),
             None if !a.speed.is_one() => (Codec::Flac, "speed change needs re-encoding (lossless)".into()),
             None if segments.len() > 1 => (Codec::Flac, "splicing needs re-encoding (lossless)".into()),
+            None if fill => (Codec::Flac, "filling gaps with the original audio needs re-encoding (lossless)".into()),
             None => (Codec::Flac, "negative offset trims the start; re-encoded for a sample-exact cut".into()),
         };
         let sample_rate = match (codec, o.sample_rate) {
@@ -243,6 +271,9 @@ impl Plan {
             sample_rate,
             default: o.default,
             nudge: o.nudge,
+            gaps,
+            fill,
+            fill_gain_db: a.fill_gain_db,
         })
     }
 }
