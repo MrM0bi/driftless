@@ -31,6 +31,9 @@ Details: [docs/algorithm.md](docs/algorithm.md).
 
 ## Usage
 
+**Windows GUI:** start `driftless-gui.exe` (optionally `driftless-gui TARGET DONOR`), choose or drop
+the target and the donor, *Analyze*, check the plot and plan, *Mux + verify*.
+
 ```
 driftless                                 # terminal UI: pick files, live offset plot, confirm, mux
 driftless analyze TARGET DONOR            # read-only: candidates, offset curve, segments, plan
@@ -45,13 +48,15 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
 
 - `ffmpeg` and `ffprobe` on `PATH` or next to the executable (`DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`
   override). They run as subprocesses; nothing links against ffmpeg.
-- Rust 1.85+ to build: `cargo build --release` → `target/release/driftless`.
+- Rust 1.85+ to build: `cargo build --release` → `target/release/driftless` and `driftless-gui`.
+  Windows executables from Linux: `scripts/windows-build.sh` (cargo-zigbuild, no mingw needed).
 
-Linux and Windows are both supported targets (CI tests on Linux and cross-builds the Windows `.exe`).
+Linux and Windows are both supported targets (CI tests on Linux and type-checks the Windows target).
+The GUI also runs on Linux; file dialogs are Windows-only there, paths are typed or dropped.
 
 ## Status
 
-Phase 1 (core and CLI) and phase 2 (TUI) work on both test sets ([docs/testing.md](docs/testing.md)).
-The best ideas of the tools surveyed before starting (dubmux, remuxy, EternalDub, avsync) are merged
-in; the list is in [docs/roadmap.md](docs/roadmap.md). Next: frame-accurate edit handling and gap
-filling, then a native Windows GUI.
+Phases 1-4 are done: core and CLI, TUI, cut and added scenes with gap filling, and the Windows GUI
+([docs/testing.md](docs/testing.md) has the results). The best ideas of the tools surveyed before
+starting (dubmux, remuxy, EternalDub, avsync) are merged in; they and the open ideas are listed in
+[docs/roadmap.md](docs/roadmap.md).

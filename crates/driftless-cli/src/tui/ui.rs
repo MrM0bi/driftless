@@ -3,8 +3,8 @@
 
 use super::picker::human_size;
 use super::{App, ChartMode, Field, LogKind, Phase, Popup};
-use crate::report;
 use driftless_core::analyze::Probe;
+use driftless_core::report;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};

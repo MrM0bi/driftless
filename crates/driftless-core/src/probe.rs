@@ -6,6 +6,12 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// File extensions the pickers offer (containers and raw audio ffmpeg reads).
+pub const MEDIA_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mts", "webm", "vob", "mpg", "mpeg", "wmv", "mka", "m4a", "mp3",
+    "aac", "ac3", "eac3", "ec3", "dts", "thd", "flac", "wav", "opus", "ogg", "mp2",
+];
+
 #[derive(Clone, Debug, Serialize)]
 pub struct MediaInfo {
     pub path: PathBuf,
@@ -74,7 +80,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo> {
     if !path.is_file() {
         bail!("{} does not exist or is not a file", path.display());
     }
-    let mut cmd = std::process::Command::new(&tools.ffprobe);
+    let mut cmd = tools.ffprobe();
     cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path);
     let out = run_capture(&mut cmd)?;
     let v: Value = serde_json::from_slice(&out).context("ffprobe returned invalid JSON")?;

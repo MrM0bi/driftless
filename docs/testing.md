@@ -4,7 +4,8 @@
 
 `cargo test`: synthetic signals only (correlation, warping, fitting, segmentation, routing, filter
 strings, language codes, ffprobe parsing) and TUI rendering/key handling on ratatui's
-`TestBackend`. No media, no ffmpeg needed.
+`TestBackend`, and GUI state (file drops, option mapping, guards) on a headless egui context. No
+media, no ffmpeg needed.
 
 ## Real-media regression
 
@@ -86,3 +87,24 @@ low-correlation outlier probes, worst 273 ms at r 0.30).
 
 `--nudge-ms 40` makes the offset +15 ms, so `auto` stream-copies the AAC: **PASS** against the
 expected 40 ms (median 0.7 ms), and `--integrity` finds the video and original audio bit-identical.
+
+## Windows and the GUI
+
+The Windows executables are cross-built from WSL with `scripts/windows-build.sh` (zig, no mingw) and
+run on the Windows side; ffmpeg 9.1 from winget is on the Windows PATH. The GUI has an unattended
+smoke mode (`openspec/specs/gui/spec.md`), driven from WSL through `cmd.exe`:
+
+```bash
+cmd.exe /c 'set DRIFTLESS_GUI_SMOKE=C:\Temp\smoke&& set DRIFTLESS_GUI_SMOKE_OUT=S:\Temp\test.mkv&& driftless-gui.exe TARGET DONOR'
+# C:\Temp\smoke: analyzed.bmp, muxed.bmp, log.txt (without _OUT: analysis only, nothing written)
+```
+
+Results (2026-12-09, Windows 11):
+
+- **Southpaw, CLI** (`driftless.exe mux`): same analysis as on Linux (speed 1001/1000, seven
+  segments, credits +17.833 s); three ffmpeg processes and the router through Windows pipes:
+  **PASS**, 100 % within 40 ms, median 0.3 ms, p95 5.0 ms.
+- **Southpaw, GUI**: plot shows the four step levels within ±100 ms and the cut-scene gap at 2:00;
+  22 probes (credits, one outlier) lie outside the default view and are counted above the plot.
+- **The Wild Robot, GUI** (smoke with `_OUT`): analysis, mux and verification in the GUI: **PASS**,
+  99 % within 40 ms, median 0.2 ms, p95 0.4 ms (same as the Linux CLI); verify points plotted live.

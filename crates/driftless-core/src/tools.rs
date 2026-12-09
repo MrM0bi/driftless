@@ -18,10 +18,28 @@ impl Tools {
 
     /// An ffmpeg command with the flags every invocation wants.
     pub fn ffmpeg(&self) -> Command {
-        let mut c = Command::new(&self.ffmpeg);
+        let mut c = command(&self.ffmpeg);
         c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
         c
     }
+
+    pub fn ffprobe(&self) -> Command {
+        command(&self.ffprobe)
+    }
+}
+
+/// A command that opens no console window on Windows (the GUI has none, and each ffmpeg run would
+/// flash one).
+fn command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
 }
 
 fn find(name: &str, env: &str) -> Result<PathBuf> {
@@ -29,16 +47,16 @@ fn find(name: &str, env: &str) -> Result<PathBuf> {
         return Ok(PathBuf::from(p));
     }
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    // Next to our own executable first: a portable bundle should use its own copy.
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(p) = me.parent().map(|d| d.join(&exe)).filter(|p| p.is_file()) {
+            return Ok(p);
+        }
+    }
     let paths = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&paths) {
         let p = dir.join(&exe);
         if p.is_file() {
-            return Ok(p);
-        }
-    }
-    // Next to our own executable (portable Windows bundle).
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(p) = me.parent().map(|d| d.join(&exe)).filter(|p| p.is_file()) {
             return Ok(p);
         }
     }

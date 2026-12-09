@@ -15,6 +15,7 @@ pub mod plan;
 pub mod probe;
 pub mod progress;
 pub mod rational;
+pub mod report;
 pub mod tools;
 pub mod verify;
 pub mod xcorr;

@@ -2,7 +2,8 @@
 
 **Project:** add the dub from one release of a film (the *donor*) to a better release (the *target*),
 in sync, without re-encoding the video, and verify the result automatically. Rust workspace:
-`driftless-core` (library), `driftless-cli` (clap CLI + ratatui TUI in `src/tui/`), `gui` (egui, planned).
+`driftless-core` (library), `driftless-cli` (clap CLI + ratatui TUI in `src/tui/`), `driftless-gui`
+(egui/eframe desktop GUI, Windows-first).
 
 **Keep docs current, but keep this file small.** Update it only when a rule, command, pitfall or
 pointer-table row changes. Detail lives in `docs/` (Tier 1) and `openspec/specs/` (behaviour truth,
@@ -22,12 +23,13 @@ probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─►
    ─► verify (re-measure output vs target) ─► pass: rename / fail: delete
 ```
 
-- ffmpeg/ffprobe are **subprocesses only** (no linking; keeps Windows builds trivial). Lookup: PATH,
-  next to the executable, or `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`.
+- ffmpeg/ffprobe are **subprocesses only** (no linking; keeps Windows builds trivial). Lookup:
+  `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`, next to the executable, then PATH. Build commands via
+  `Tools::ffmpeg()` / `ffprobe()` (no console window flashes under the Windows GUI).
 - The core is UI-agnostic: progress (stages, fractions, live probes) and cancellation go through the
   `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
-  interface; tests assert on it). `Plan::build` and `pipeline::mux_and_verify` are shared by all front
-  ends, so cleanup rules live in one place.
+  interface; tests assert on it). `Plan::build`, `pipeline::mux_and_verify` and the text summaries
+  (`report`) are shared by all front ends, so cleanup rules and wording live in one place.
 - Model: `target_time = donor_time / speed + offset(segment)`. Speeds are exact rationals when they
   match a known film/video conversion.
 
@@ -57,6 +59,7 @@ cargo clippy --all-targets -- -D warnings && cargo fmt --check
 cargo run -p driftless-cli -- analyze TARGET DONOR      # read-only
 cargo test -p driftless-cli --test media -- --ignored   # real-media regression (skips if absent)
 scripts/media-test.sh          # full mux + verify on both test sets
+scripts/windows-build.sh       # Windows .exe files from Linux (cargo-zigbuild + zig)
 ```
 
 CI (Woodpecker, `.woodpecker.yaml`): fmt, clippy, tests on Linux, a Windows type-check (clippy for

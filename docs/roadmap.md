@@ -6,7 +6,7 @@
 | 1+ | ideas merged from the surveyed tools (below) | done |
 | 2 | TUI (ratatui): file picking, progress, live offset plot, options, confirm before mux, verification view, cancel | done |
 | 3 | different edits: wide search (scenes cut or added, up to ±5 min), gap filling with original audio, two-pass step location, pruning of false levels | done |
-| 4 | Windows GUI (egui/eframe, single .exe): waveform/offset view, manual nudge, listen | open |
+| 4 | Windows GUI (egui/eframe, single .exe): files by dialog or drop, live offset plot with segments and gaps, options and nudge, confirm, verification view, cancel | done (listen preview open) |
 
 ## Merged from the surveyed tools
 
@@ -37,5 +37,7 @@
   file (some TVs stall otherwise).
 - **Center-free analysis downmix** (remuxy): leave out the dialogue centre channel of 5.1/7.1
   references when measuring a dub against an original.
-- **mkvmerge backend** when installed; **listen preview** of a splice (EternalDub F8/F9), natural in
-  the GUI.
+- **mkvmerge backend** when installed.
+- **Listen preview** in the GUI (EternalDub F8/F9): play a few seconds around a splice or gap with
+  the dub over the target's audio, to judge by ear what the warnings flag.
+- **Release automation**: tagged builds that attach `driftless.exe` and `driftless-gui.exe`.

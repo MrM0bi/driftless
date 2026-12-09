@@ -1,14 +1,13 @@
 //! `driftless` command-line interface and terminal UI.
 
-mod report;
 mod tui;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use driftless_core::analyze::{self, AnalyzeOptions};
 use driftless_core::pipeline::{self, MuxOptions};
-use driftless_core::verify;
 use driftless_core::{Codec, Event, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
+use driftless_core::{report, verify};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;

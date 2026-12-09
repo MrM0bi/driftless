@@ -5,11 +5,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::widgets::ListState;
 use std::path::{Path, PathBuf};
 
-const MEDIA: &[&str] = &[
-    "mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mts", "webm", "vob", "mpg", "mpeg", "wmv", "mka", "m4a", "mp3",
-    "aac", "ac3", "eac3", "ec3", "dts", "thd", "flac", "wav", "opus", "ogg", "mp2",
-];
-
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
@@ -119,7 +114,9 @@ impl Picker {
 }
 
 fn is_media(p: &Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| MEDIA.contains(&e.to_ascii_lowercase().as_str()))
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| driftless_core::probe::MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 pub fn human_size(b: u64) -> String {

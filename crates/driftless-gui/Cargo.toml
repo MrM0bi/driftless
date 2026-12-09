@@ -1,0 +1,23 @@
+[package]
+name = "driftless-gui"
+description = "Windows-first desktop GUI for driftless"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "driftless-gui"
+path = "src/main.rs"
+
+[dependencies]
+driftless-core = { path = "../driftless-core" }
+anyhow.workspace = true
+serde.workspace = true
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui_plot = "0.33"
+
+# Native file dialogs on Windows; elsewhere paths are typed or dropped onto the window.
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }

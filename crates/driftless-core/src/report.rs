@@ -1,10 +1,10 @@
 //! Human-readable summaries of analysis, plan and verification, as lines (printed by the CLI,
-//! shown in the TUI log).
+//! shown in the TUI and GUI).
 
-use driftless_core::analyze::{Analysis, ResidualStats};
-use driftless_core::probe::MediaInfo;
-use driftless_core::verify::Verification;
-use driftless_core::{Codec, Plan, Rational};
+use crate::analyze::{Analysis, ResidualStats};
+use crate::probe::MediaInfo;
+use crate::verify::Verification;
+use crate::{Codec, Plan, Rational};
 use std::path::Path;
 
 pub fn hms(t: f64) -> String {

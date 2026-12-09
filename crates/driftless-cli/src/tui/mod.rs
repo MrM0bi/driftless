@@ -385,7 +385,7 @@ impl App {
             Msg::Probed(f, r) => {
                 let name = if f == Field::Target { "target" } else { "donor" };
                 match &r {
-                    Ok(m) => self.log(LogKind::Dim, format!("{name}: {}", crate::report::media_line(m))),
+                    Ok(m) => self.log(LogKind::Dim, format!("{name}: {}", driftless_core::report::media_line(m))),
                     Err(e) => self.log(LogKind::Bad, format!("{name}: {e}")),
                 }
                 // Ignore results for a path that has changed since.
@@ -399,7 +399,7 @@ impl App {
                 self.phase = Phase::Idle;
                 self.stage = "analysis done".into();
                 self.fraction = 1.0;
-                for l in crate::report::analysis_lines(&a) {
+                for l in driftless_core::report::analysis_lines(&a) {
                     let kind = if l.starts_with("warning") { LogKind::Warn } else { LogKind::Normal };
                     self.log(kind, l);
                 }
@@ -416,7 +416,7 @@ impl App {
             Msg::Muxed(r) => {
                 self.phase = Phase::Idle;
                 self.fraction = 1.0;
-                for l in crate::report::verification_lines(&r.verification) {
+                for l in driftless_core::report::verification_lines(&r.verification) {
                     let kind = if l.contains("FAIL") { LogKind::Bad } else { LogKind::Normal };
                     self.log(kind, l);
                 }
