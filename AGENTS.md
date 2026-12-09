@@ -2,7 +2,7 @@
 
 **Project:** add the dub from one release of a film (the *donor*) to a better release (the *target*),
 in sync, without re-encoding the video, and verify the result automatically. Rust workspace:
-`driftless-core` (library), `driftless-cli` (clap; ratatui TUI planned), `gui` (egui, planned).
+`driftless-core` (library), `driftless-cli` (clap CLI + ratatui TUI in `src/tui/`), `gui` (egui, planned).
 
 **Keep docs current, but keep this file small.** Update it only when a rule, command, pitfall or
 pointer-table row changes. Detail lives in `docs/` (Tier 1) and `openspec/specs/` (behaviour truth,
@@ -24,8 +24,10 @@ probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─►
 
 - ffmpeg/ffprobe are **subprocesses only** (no linking; keeps Windows builds trivial). Lookup: PATH,
   next to the executable, or `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`.
-- The core is UI-agnostic: progress goes through the `Progress` trait; every result type is `Serialize`
-  (the CLI's `--json` and `--report` are the machine interface; tests assert on it).
+- The core is UI-agnostic: progress (stages, fractions, live probes) and cancellation go through the
+  `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
+  interface; tests assert on it). `Plan::build` and `pipeline::mux_and_verify` are shared by all front
+  ends, so cleanup rules live in one place.
 - Model: `target_time = donor_time / speed + offset(segment)`. Speeds are exact rationals when they
   match a known film/video conversion.
 
@@ -40,6 +42,9 @@ probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─►
 - **Language codes:** Matroska stores ISO 639-2/B (`ger`, not `deu`). Compare via `lang::normalize`.
 - **`atempo`/`adelay` into an encoder** gave `Non-monotonic DTS`; rendering therefore runs through the
   Rust router (sample-exact placement) and exact-rate `aresample/asetrate` stretching.
+- **Encoder priming is not removed on playback from Matroska** (AAC 1024, AC3/E-AC3 256, Opus 312
+  samples): the router starts that many frames early (`mux::encoder_delay`). Verification caught the
+  21 ms AAC shift; re-measure when adding a codec.
 - **Donor audio longer than the target**: the router stops at the target's end and kills the decoder;
   its broken-pipe exit is expected, not an error.
 

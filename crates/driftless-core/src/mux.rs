@@ -5,12 +5,15 @@
 //!                                                                                  │ stdout
 //! driftless: place samples per plan segment (offset, 10 ms crossfades at steps)  <─┘
 //!                                                                                  │ stdin
-//! ffmpeg #2: target (all streams copied) + PCM -> FLAC  ──> output.partial.mkv   <─┘
+//! ffmpeg #2: target (all streams copied) + PCM -> FLAC/AAC/...  ──> .output.partial.mkv  <─┘
 //! ```
+//! A plan with speed 1, one segment and a non-negative offset can instead stream-copy the donor
+//! packets with shifted timestamps (`Codec::Copy`).
 //! The video is never decoded or re-encoded.
 
-use crate::plan::{Plan, Speed};
+use crate::plan::{Codec, Plan, Speed};
 use crate::probe::MediaInfo;
+use crate::progress::Cancelled;
 use crate::{Progress, Tools};
 use anyhow::{Context, Result, bail};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -48,10 +51,11 @@ pub fn default_output(target: &Path, language: Option<&str>) -> PathBuf {
     target.with_file_name(format!("{stem}.{}.mkv", language.unwrap_or("dub")))
 }
 
-/// Temporary path the mux writes to before verification.
+/// Temporary path the mux writes to before verification: a dotfile next to the output, so media
+/// servers (Plex, Jellyfin) never scan a half-written or unverified file.
 pub fn partial_path(output: &Path) -> PathBuf {
     let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    output.with_file_name(format!("{stem}.partial.mkv"))
+    output.with_file_name(format!(".{stem}.partial.mkv"))
 }
 
 fn drain_stderr(child: &mut Child) -> std::thread::JoinHandle<String> {
@@ -63,6 +67,61 @@ fn drain_stderr(child: &mut Child) -> std::thread::JoinHandle<String> {
     })
 }
 
+fn default_layout(ch: usize) -> String {
+    match ch {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}c"),
+    }
+}
+
+/// Target audio codecs Matroska cannot take by copy; they become FLAC (lossless).
+const PCM_NEEDS_FLAC: &[&str] = &["pcm_dvd", "pcm_bluray"];
+
+/// Arguments mapping and copying the target's streams (output stream order = target order, the
+/// new track last): data streams and cover images dropped, `mov_text` to SRT, disc PCM to FLAC.
+pub fn target_map_args(target: &MediaInfo) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-map".into(), "0".into(), "-map".into(), "-0:d".into()];
+    for i in &target.attached_pics {
+        a.extend(["-map".into(), format!("-0:{i}")]);
+    }
+    a.extend(["-c".into(), "copy".into()]);
+    for s in &target.subtitles {
+        if s.codec == "mov_text" {
+            a.extend([format!("-c:s:{}", s.order), "srt".into()]);
+        }
+    }
+    for t in &target.audio {
+        if PCM_NEEDS_FLAC.contains(&t.codec.as_str()) {
+            a.extend([format!("-c:a:{}", t.order), "flac".into()]);
+        }
+    }
+    a
+}
+
+/// Metadata and disposition arguments for the new track at output audio index `n`.
+fn track_args(plan: &Plan, target: &MediaInfo, n: usize) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(l) = &plan.language {
+        a.extend([format!("-metadata:s:a:{n}"), format!("language={l}")]);
+    }
+    if let Some(t) = &plan.title {
+        a.extend([format!("-metadata:s:a:{n}"), format!("title={t}")]);
+    }
+    if plan.default {
+        // Clear only the default flag on the originals; forced/comment flags stay.
+        for t in &target.audio {
+            a.extend([format!("-disposition:a:{}", t.order), "-default".into()]);
+        }
+        a.extend([format!("-disposition:a:{n}"), "default".into()]);
+    } else {
+        a.extend([format!("-disposition:a:{n}"), "0".into()]);
+    }
+    a
+}
+
 /// Render `plan` into `dest` (Matroska). The caller verifies and renames.
 pub fn render(
     tools: &Tools,
@@ -72,19 +131,20 @@ pub fn render(
     dest: &Path,
     progress: &dyn Progress,
 ) -> Result<()> {
+    if plan.codec == Codec::Copy {
+        return render_copy(tools, plan, target, dest, progress);
+    }
     let ds = donor.audio.get(plan.donor_track).context("donor track out of range")?;
-    let rate = ds.sample_rate;
     let ch = ds.channels.max(1) as usize;
-    let layout = ds.channel_layout.clone().unwrap_or_else(|| match ch {
-        1 => "mono".into(),
-        2 => "stereo".into(),
-        6 => "5.1".into(),
-        8 => "7.1".into(),
-        n => format!("{n}c"),
-    });
+    let layout = ds.channel_layout.clone().unwrap_or_else(|| default_layout(ch));
+    let rate = plan.sample_rate;
 
     let mut chain = vec!["aresample=async=1:first_pts=0".to_string()];
-    chain.extend(stretch_filter(plan.speed, rate));
+    match stretch_filter(plan.speed, rate) {
+        Some(f) => chain.push(f),
+        None if rate != ds.sample_rate => chain.push(format!("aresample={rate}")),
+        None => {}
+    }
     let mut dec = tools
         .ffmpeg()
         .arg("-i")
@@ -99,27 +159,23 @@ pub fn render(
         .context("failed to start ffmpeg (decode)")?;
     let dec_err = drain_stderr(&mut dec);
 
-    let new_idx = target.audio.len();
+    let n = target.audio.len();
     let mut mux_cmd = tools.ffmpeg();
     mux_cmd
         .arg("-y")
         .arg("-i")
         .arg(&target.path)
         .args(["-f", "f32le", "-ar", &rate.to_string(), "-ch_layout", &layout, "-i", "pipe:0"])
-        .args(["-map", "0", "-map", "-0:d", "-map", "1:a", "-c", "copy"])
-        .args([&format!("-c:a:{new_idx}"), "flac"]);
-    for s in &target.subtitles {
-        if s.codec == "mov_text" {
-            mux_cmd.args([&format!("-c:s:{}", s.order), "srt"]);
-        }
+        .args(target_map_args(target))
+        .args(["-map", "1:a"])
+        .args([format!("-c:a:{n}"), plan.codec.encoder().unwrap_or("flac").to_string()]);
+    if let Some(b) = plan.bitrate.as_ref().filter(|_| plan.codec != Codec::Flac) {
+        mux_cmd.args([format!("-b:a:{n}"), b.clone()]);
     }
-    if let Some(l) = &plan.language {
-        mux_cmd.args([&format!("-metadata:s:a:{new_idx}"), &format!("language={l}")]);
+    if matches!(plan.codec, Codec::Ac3 | Codec::Eac3) && ch > 6 {
+        mux_cmd.args([format!("-ac:a:{n}"), "6".into()]);
     }
-    if let Some(t) = &plan.title {
-        mux_cmd.args([&format!("-metadata:s:a:{new_idx}"), &format!("title={t}")]);
-    }
-    mux_cmd.args([&format!("-disposition:a:{new_idx}"), "0", "-f", "matroska"]).arg(dest);
+    mux_cmd.args(track_args(plan, target, n)).args(["-f", "matroska"]).arg(dest);
     let mut mux = mux_cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -128,16 +184,32 @@ pub fn render(
         .context("failed to start ffmpeg (mux)")?;
     let mux_err = drain_stderr(&mut mux);
 
-    let routed =
-        route(plan, rate, ch, target.duration, dec.stdout.take().unwrap(), mux.stdin.take().unwrap(), progress);
+    let routed = route(
+        plan,
+        rate,
+        ch,
+        target.duration,
+        encoder_delay(plan.codec),
+        dec.stdout.take().unwrap(),
+        mux.stdin.take().unwrap(),
+        progress,
+    );
     // Routing stops at the end of the target timeline; a donor with audio left gets cut off.
     let reached_eof = matches!(routed, Ok(true));
     if !reached_eof {
         let _ = dec.kill();
     }
+    if routed.as_ref().is_err_and(|e| e.is::<Cancelled>()) {
+        let _ = mux.kill();
+    }
     let dec_status = dec.wait()?;
     let mux_status = mux.wait()?;
     let (dec_msg, mux_msg) = (dec_err.join().unwrap_or_default(), mux_err.join().unwrap_or_default());
+    if let Err(e) = &routed {
+        if e.is::<Cancelled>() {
+            return Err(Cancelled.into());
+        }
+    }
     if !mux_status.success() {
         bail!("ffmpeg mux failed: {}", mux_msg.trim());
     }
@@ -148,13 +220,70 @@ pub fn render(
     Ok(())
 }
 
-/// Read stretched donor PCM, write target-timeline PCM. Returns whether the donor stream was
-/// read to its end.
+/// Stream-copy the donor track with its timestamps shifted by the (single, non-negative) offset.
+fn render_copy(tools: &Tools, plan: &Plan, target: &MediaInfo, dest: &Path, progress: &dyn Progress) -> Result<()> {
+    let offset = plan.segments.first().map(|s| s.offset).unwrap_or(0.0);
+    let n = target.audio.len();
+    let mut cmd = tools.ffmpeg();
+    cmd.arg("-y")
+        .arg("-i")
+        .arg(&target.path)
+        .args(["-itsoffset", &format!("{offset:.6}"), "-i"])
+        .arg(&plan.donor)
+        .args(target_map_args(target))
+        .args(["-map", &format!("1:a:{}", plan.donor_track), "-t", &format!("{:.3}", target.duration)])
+        .args(track_args(plan, target, n))
+        .args(["-progress", "pipe:1", "-nostats", "-f", "matroska"])
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("failed to start ffmpeg (mux)")?;
+    let err = drain_stderr(&mut child);
+    let total_us = target.duration * 1e6;
+    let out = BufReader::new(child.stdout.take().unwrap());
+    for line in std::io::BufRead::lines(out) {
+        let line = line?;
+        if let Some(v) = line.strip_prefix("out_time_us=") {
+            if let Ok(us) = v.trim().parse::<f64>() {
+                progress.fraction(us / total_us);
+            }
+        }
+        if progress.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Cancelled.into());
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("ffmpeg mux failed: {}", err.join().unwrap_or_default().trim());
+    }
+    progress.fraction(1.0);
+    Ok(())
+}
+
+/// Priming samples an ffmpeg encoder puts in front of the audio that Matroska playback does not
+/// remove (measured: an impulse muxed through each encoder comes back this much later). The router
+/// starts that many frames early so the decoded track lands on time.
+pub fn encoder_delay(codec: Codec) -> i64 {
+    match codec {
+        Codec::Aac => 1024,
+        Codec::Ac3 | Codec::Eac3 => 256,
+        Codec::Opus => 312,
+        Codec::Flac | Codec::Copy => 0,
+    }
+}
+
+/// Read stretched donor PCM, write target-timeline PCM starting `skip` frames in (encoder
+/// priming compensation). Returns whether the donor stream was read to its end.
+#[allow(clippy::too_many_arguments)]
 fn route(
     plan: &Plan,
     rate: u32,
     ch: usize,
     duration: f64,
+    skip: i64,
     src: impl Read,
     dst: impl Write,
     progress: &dyn Progress,
@@ -174,7 +303,7 @@ fn route(
     let mut a = vec![0f32; ch];
     let mut seg = 0usize;
     let mut bytes = Vec::with_capacity(ch * 4);
-    for n in 0..total {
+    for n in skip.min(total)..total {
         while seg + 1 < segs.len() && n >= segs[seg + 1].0 {
             seg += 1;
         }
@@ -194,6 +323,7 @@ fn route(
         out.write_all(&bytes).context("writing to ffmpeg mux")?;
         if n % (rate as i64 * 30) == 0 {
             progress.fraction(n as f64 / total as f64);
+            progress.check()?;
         }
     }
     out.flush()?;
@@ -289,9 +419,15 @@ mod tests {
             language: None,
             title: None,
             output: "o".into(),
+            codec: Codec::Flac,
+            codec_reason: String::new(),
+            bitrate: None,
+            sample_rate: 1,
+            default: false,
+            nudge: 0.0,
         };
         let mut out = Vec::new();
-        route(&plan, 1, 1, 14.0, &src[..], &mut out, &crate::progress::Silent).unwrap();
+        route(&plan, 1, 1, 14.0, 0, &src[..], &mut out, &crate::progress::Silent).unwrap();
         let v: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         assert_eq!(&v[..4], &[0.0, 0.0, 0.0, 1.0]);
         assert_eq!(v[9], 7.0);

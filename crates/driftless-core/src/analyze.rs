@@ -29,8 +29,11 @@ const MAX_STEP_DRIFT: f64 = 0.25;
 pub struct AnalyzeOptions {
     /// Target audio track used as reference (default: first; prefers the donor-ref language).
     pub target_track: Option<usize>,
+    /// Donor track that will be added (default: first language the target lacks). Edit steps are
+    /// cut at quiet points of this track.
+    pub dub_track: Option<usize>,
     /// Donor audio track used for analysis (default: same language as the target track, else the dub).
-    pub donor_track: Option<usize>,
+    pub ref_track: Option<usize>,
     /// Seconds between fine probes.
     pub probe_step: f64,
     /// Fine probe window length (seconds).
@@ -54,7 +57,8 @@ impl Default for AnalyzeOptions {
     fn default() -> Self {
         AnalyzeOptions {
             target_track: None,
-            donor_track: None,
+            dub_track: None,
+            ref_track: None,
             probe_step: 10.0,
             probe_window: 15.0,
             search_margin: 2.0,
@@ -130,12 +134,18 @@ pub struct Segment {
     /// Offset (seconds) relative to the stretched donor: `target = donor / speed + offset`.
     pub offset: f64,
     pub probes: usize,
+    /// Target times of the first and last probe measured at this offset.
+    pub first_probe: f64,
+    pub last_probe: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Analysis {
     pub target: TrackSel,
+    /// Donor track the measurement ran on.
     pub donor: TrackSel,
+    /// Donor track that gets added.
+    pub dub: TrackSel,
     pub target_fps: Option<Rational>,
     pub donor_fps: Option<Rational>,
     pub target_duration: f64,
@@ -221,8 +231,8 @@ pub fn analyze(
     progress: &dyn Progress,
 ) -> Result<Analysis> {
     let t_track = pick_target_track(target, opts.target_track)?;
-    let dub = pick_dub_track(target, donor, None)?;
-    let d_track = match opts.donor_track {
+    let dub = pick_dub_track(target, donor, opts.dub_track)?;
+    let d_track = match opts.ref_track {
         Some(i) => pick_dub_track(target, donor, Some(i))?,
         None => pick_donor_ref(&target.audio[t_track], donor, dub),
     };
@@ -295,7 +305,16 @@ pub fn analyze(
     }
     progress.stage("locating edit steps");
     let fd = if use_slope { warp(&detrend(&env_d.data, 250), speed.factor) } else { fd };
-    let segments = segments(&probes, offset, span, &ft, &fd);
+    let mut segments = segments(&probes, offset, span, &ft, &fd);
+    if segments.len() > 1 {
+        let env_dub = if dub == d_track {
+            env_d.clone()
+        } else {
+            progress.stage("decoding dub track");
+            decode::envelope(tools, &donor.path, dub, donor.duration, cache, progress)?
+        };
+        snap_to_quiet(&mut segments, &warp(&env_dub.data, speed.factor));
+    }
     for p in probes.iter_mut() {
         p.segment_residual = p.target_time - (p.donor_time / speed.factor + segment_offset(&segments, p.target_time));
         p.inlier = p.confident && p.segment_residual.abs() <= opts.tolerance;
@@ -314,6 +333,7 @@ pub fn analyze(
     Ok(Analysis {
         target: TrackSel { path: target.path.clone(), track: t_track, description: target.audio[t_track].describe() },
         donor: TrackSel { path: donor.path.clone(), track: d_track, description: donor.audio[d_track].describe() },
+        dub: TrackSel { path: donor.path.clone(), track: dub, description: donor.audio[dub].describe() },
         target_fps: target.fps(),
         donor_fps: donor.fps(),
         target_duration: target.duration,
@@ -407,7 +427,7 @@ pub(crate) fn fine_probes(
             let t_start = lo as f64 + m.lag;
             let target_time = (t_start + win as f64 / 2.0) / ENV_RATE;
             let donor_time = (u as f64 + win as f64 / 2.0) / ENV_RATE * speed;
-            Some(Probe {
+            let probe = Probe {
                 donor_time,
                 target_time,
                 offset: target_time - donor_time,
@@ -417,7 +437,9 @@ pub(crate) fn fine_probes(
                 ratio: m.ratio(),
                 confident: !edge && m.r >= o.min_r && m.ratio() >= o.min_ratio,
                 inlier: false,
-            })
+            };
+            progress.event(crate::Event::Probe(probe.clone()));
+            Some(probe)
         })
         .collect()
 }
@@ -469,7 +491,14 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
         if let Some(last) = out.last_mut() {
             last.end = start;
         }
-        out.push(Segment { start, end: span, offset: offset + l.level, probes: l.count });
+        out.push(Segment {
+            start,
+            end: span,
+            offset: offset + l.level,
+            probes: l.count,
+            first_probe: l.first,
+            last_probe: l.last,
+        });
     }
     out
 }
@@ -528,5 +557,45 @@ fn locate_step(ft: &[f32], fd: &[f32], t0: f64, t1: f64, a: f64, b: f64) -> f64 
         ts[ts.len() - 1]
     } else {
         (ts[best_k - 1] + ts[best_k]) / 2.0
+    }
+}
+
+/// How far (seconds) a step may move to reach a quiet point, and the quiet window length.
+const SNAP_RANGE: f64 = 3.0;
+const SNAP_WINDOW: f64 = 0.3;
+
+/// Move each step to the quietest `SNAP_WINDOW` of the dub within `SNAP_RANGE` (bounded by the
+/// probes that measured either offset), so a splice lands in a pause rather than mid-word.
+/// `dub` is the dub's log-energy envelope warped onto the target time scale.
+fn snap_to_quiet(segs: &mut [Segment], dub: &[f32]) {
+    let half = (SNAP_WINDOW / 2.0 * ENV_RATE) as isize;
+    // Linear energy summed over the window around target time t, dub placed with offset `off`.
+    let energy = |t: f64, off: f64| -> Option<f64> {
+        let c = ((t - off) * ENV_RATE) as isize;
+        if c - half < 0 || c + half >= dub.len() as isize {
+            return None;
+        }
+        Some(dub[(c - half) as usize..(c + half) as usize].iter().map(|&x| (x as f64).exp()).sum())
+    };
+    for i in 1..segs.len() {
+        let (a, b) = (segs[i - 1].offset, segs[i].offset);
+        let lo = (segs[i].start - SNAP_RANGE).max(segs[i - 1].last_probe);
+        let hi = (segs[i].start + SNAP_RANGE).min(segs[i].first_probe);
+        let mut best: Option<(f64, f64)> = None;
+        let mut t = lo;
+        while t <= hi {
+            // Both sides of the splice should be quiet.
+            if let (Some(x), Some(y)) = (energy(t, a), energy(t, b)) {
+                let e = x.max(y);
+                if best.is_none_or(|(_, be)| e < be) {
+                    best = Some((t, e));
+                }
+            }
+            t += 0.01;
+        }
+        if let Some((t, _)) = best {
+            segs[i].start = t;
+            segs[i - 1].end = t;
+        }
     }
 }

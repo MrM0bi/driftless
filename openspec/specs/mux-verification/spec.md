@@ -25,6 +25,15 @@ target's (codec, size, frame rate), the language tag, and that the duration is w
 - **WHEN** the plan says `de` and the container stores `ger`
 - **THEN** the language check passes
 
+### Requirement: Optional integrity proof
+
+With `--integrity` verification SHALL compare packet hashes of every copied stream of the target
+with the output's (skipping streams the mux converts) and fail on any difference.
+
+#### Scenario: Remux from MP4 to Matroska
+- **WHEN** a HEVC/E-AC3 MP4 target is muxed with `--integrity`
+- **THEN** the integrity check reports the copied streams bit-identical
+
 ### Requirement: Existing files can be verified
 
 `driftless verify OUTPUT --target TARGET` SHALL run the same checks on any muxed file (default: its

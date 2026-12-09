@@ -14,6 +14,8 @@ pub struct MediaInfo {
     pub video: Option<VideoStream>,
     pub audio: Vec<AudioStream>,
     pub subtitles: Vec<SubtitleStream>,
+    /// Global indices of embedded cover images (dropped when muxing).
+    pub attached_pics: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -100,6 +102,7 @@ fn parse(path: &Path, v: &Value) -> Result<MediaInfo> {
         video: None,
         audio: vec![],
         subtitles: vec![],
+        attached_pics: vec![],
     };
     let streams = v.get("streams").and_then(|x| x.as_array()).cloned().unwrap_or_default();
     for st in &streams {
@@ -108,8 +111,12 @@ fn parse(path: &Path, v: &Value) -> Result<MediaInfo> {
         let tags = st.get("tags").cloned().unwrap_or(Value::Null);
         let disp = st.get("disposition").cloned().unwrap_or(Value::Null);
         let is_flag = |k: &str| disp.get(k).and_then(|x| x.as_i64()) == Some(1);
+        if is_flag("attached_pic") {
+            info.attached_pics.push(index);
+            continue;
+        }
         match s(st, "codec_type").as_deref() {
-            Some("video") if info.video.is_none() && !is_flag("attached_pic") => {
+            Some("video") if info.video.is_none() => {
                 let fps = s(st, "r_frame_rate")
                     .and_then(|r| Rational::parse(&r))
                     .or_else(|| s(st, "avg_frame_rate").and_then(|r| Rational::parse(&r)));

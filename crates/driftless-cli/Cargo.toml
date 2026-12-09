@@ -14,5 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ctrlc = "3.5.4"
 driftless-core = { path = "../driftless-core" }
+ratatui = "0.29.0"
 serde_json.workspace = true

@@ -97,6 +97,11 @@ pub fn envelope(
         pending.drain(..whole);
         if block_energy.len() % 50_000 < 4096 {
             progress.fraction(block_energy.len() as f64 / expected_blocks);
+            if progress.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(crate::progress::Cancelled.into());
+            }
         }
     }
     let status = child.wait()?;

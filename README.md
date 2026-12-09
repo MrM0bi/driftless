@@ -22,8 +22,9 @@ fails the check is not kept.
    searched over the whole target, so no manual pre-alignment is needed.
 4. **Fine probes** every 10 s, robust fit, and segmentation into constant-offset runs where the
    releases differ by small edits.
-5. **Render + mux**: the donor is stretched by an exact ratio, placed sample-exactly on the target
-   timeline, encoded as FLAC and muxed next to the stream-copied target streams.
+5. **Render + mux**: when nothing must change the dub is copied untouched; otherwise it is stretched
+   by an exact ratio, placed sample-exactly on the target timeline (splices in quiet spots) and
+   encoded (FLAC by default), next to the stream-copied target streams.
 6. **Verify**: re-measure the new track against the target's original audio. Pass, or delete.
 
 Details: [docs/algorithm.md](docs/algorithm.md).
@@ -31,9 +32,10 @@ Details: [docs/algorithm.md](docs/algorithm.md).
 ## Usage
 
 ```
+driftless                                 # terminal UI: pick files, live offset plot, confirm, mux
 driftless analyze TARGET DONOR            # read-only: candidates, offset curve, segments, plan
 driftless analyze TARGET DONOR --json     # the same, machine-readable
-driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--report report.json]
+driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--codec auto] [--default] [--report report.json]
 driftless verify OUT.mkv --target TARGET  # check any muxed file
 ```
 
@@ -49,5 +51,7 @@ Linux and Windows are both supported targets (CI tests on Linux and cross-builds
 
 ## Status
 
-Phase 1 (core and CLI) works on both test sets ([docs/testing.md](docs/testing.md)). Next: a ratatui
-TUI, frame-accurate edit handling, then a native Windows GUI ([docs/roadmap.md](docs/roadmap.md)).
+Phase 1 (core and CLI) and phase 2 (TUI) work on both test sets ([docs/testing.md](docs/testing.md)).
+The best ideas of the tools surveyed before starting (dubmux, remuxy, EternalDub, avsync) are merged
+in; the list is in [docs/roadmap.md](docs/roadmap.md). Next: frame-accurate edit handling and gap
+filling, then a native Windows GUI.

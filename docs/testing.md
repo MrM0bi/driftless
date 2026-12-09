@@ -3,7 +3,8 @@
 ## Unit tests
 
 `cargo test`: synthetic signals only (correlation, warping, fitting, segmentation, routing, filter
-strings, language codes, ffprobe parsing). No media, no ffmpeg needed.
+strings, language codes, ffprobe parsing) and TUI rendering/key handling on ratatui's
+`TestBackend`. No media, no ffmpeg needed.
 
 ## Real-media regression
 
@@ -45,6 +46,12 @@ median 0.4 ms, p95 5.0 ms, max 11.2 ms.
 55 % within 40 ms, median 24 ms, p95 80 ms; the worst probes sit at +80-93 ms between 0:54 and 1:20,
 the edit step a single offset cannot follow.
 
+`--codec aac --default`: **PASS**, median 0.3 ms, p95 5.0 ms (before the encoder-priming fix the
+median was a constant 21 ms, which verification rejected); the new track is the only default.
+
+An audio-only donor (`Southpaw_DE.m4a`, the DE track stream-copied out of the MP4) gives the same
+speed, segments and residuals; the language is still guessed from the file name.
+
 ### Set 2: The Wild Robot (reverse direction)
 
 | File | Role | Facts |
@@ -58,3 +65,6 @@ runtime (p95 residual 0.6 ms). The donor's video was re-timed to 24 fps without 
 
 End to end: **PASS**, 99 % of 394 confident probes within 40 ms, median 0.2 ms, p95 0.4 ms (three
 low-correlation outlier probes, worst 273 ms at r 0.30).
+
+`--nudge-ms 40` makes the offset +15 ms, so `auto` stream-copies the AAC: **PASS** against the
+expected 40 ms (median 0.7 ms), and `--integrity` finds the video and original audio bit-identical.

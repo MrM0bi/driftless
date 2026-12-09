@@ -7,12 +7,34 @@ Add the donor track to a copy of the target, placed per the plan, without re-enc
 
 ### Requirement: Video and existing streams are copied untouched
 
-The output SHALL contain every target stream except data streams, stream-copied, plus the new audio
-track as the last audio track (FLAC, language ISO 639-2/B, title, not default).
+The output SHALL contain every target stream except data streams and embedded cover images,
+stream-copied (`mov_text` converted to SRT, disc PCM to FLAC), plus the new audio track as the last
+audio track (language ISO 639-2/B, title).
 
 #### Scenario: Muxing into Matroska
 - **WHEN** `driftless mux TARGET DONOR` succeeds
 - **THEN** the output is Matroska with the target's video stream unchanged and one more audio track
+
+### Requirement: Codec choice
+
+With `auto` the system SHALL stream-copy the donor track (timestamps shifted by the offset) when the
+speed is 1, there is one segment, the offset is not negative and Matroska can hold the codec;
+otherwise it SHALL re-encode to FLAC. `copy`, `flac`, `aac`, `ac3`, `eac3` and `opus` SHALL be
+selectable; `copy` SHALL be refused when its conditions do not hold. Re-encoded tracks default to
+48 kHz.
+
+#### Scenario: Same speed, positive offset
+- **WHEN** speed is 1, one segment, offset +15 ms, donor AAC
+- **THEN** the AAC packets are copied unchanged
+
+### Requirement: Track flags and manual nudge
+
+`--default` SHALL make the new track the default audio track, clearing only the default flag of the
+others. `--nudge-ms` SHALL shift every segment offset, and verification SHALL expect that shift.
+
+#### Scenario: Nudge is not a verification failure
+- **WHEN** the dub is muxed with `--nudge-ms 40`
+- **THEN** verification measures against +40 ms and passes
 
 ### Requirement: Placement is sample exact
 
@@ -26,7 +48,7 @@ with 10 ms crossfades at segment changes; silence where the donor has no audio.
 
 ### Requirement: No unverified output is left behind
 
-The mux SHALL write to a `.partial.mkv` file and rename it to the output only after verification
+The mux SHALL write to a hidden `.<name>.partial.mkv` file and rename it to the output only after verification
 passed; on failure it SHALL delete the partial file unless `--keep-failed` is given (then
 `*.FAILED.mkv`), and SHALL exit with code 2.
 
@@ -34,9 +56,18 @@ passed; on failure it SHALL delete the partial file unless `--keep-failed` is gi
 - **WHEN** verification fails without `--keep-failed`
 - **THEN** no output file exists and the exit code is 2
 
+### Requirement: Cancellation leaves nothing behind
+
+Cancelling (Ctrl-C in the CLI, Esc in the TUI) SHALL stop ffmpeg and delete the partial file.
+
+#### Scenario: Cancel during muxing
+- **WHEN** the user cancels while the output is being written
+- **THEN** no partial or output file remains and the CLI exits with 130
+
 ### Requirement: Existing outputs are not overwritten silently
 
-The mux SHALL refuse to start when the output exists, unless `--force` is given.
+The mux SHALL refuse to start when the output exists, unless `--force` is given, and SHALL refuse an
+output path equal to an input.
 
 #### Scenario: Output exists
 - **WHEN** the output path exists and `--force` is absent

@@ -39,6 +39,7 @@ pub fn verify(
     ref_track: usize,
     new_track: usize,
     language: Option<&str>,
+    expected_offset: f64,
     threshold_ms: f64,
     cache: Option<&Path>,
     progress: &dyn Progress,
@@ -98,7 +99,7 @@ pub fn verify(
     let opts = AnalyzeOptions { search_margin: 1.0, tolerance: threshold_ms / 1000.0, ..AnalyzeOptions::default() };
     let ft = detrend(&env_ref.data, 250);
     let fn_ = detrend(&env_new.data, 250);
-    let mut probes = fine_probes(&ft, &fn_, 1.0, 0.0, &opts, progress);
+    let mut probes = fine_probes(&ft, &fn_, 1.0, -expected_offset, &opts, progress);
     for p in probes.iter_mut() {
         p.segment_residual = p.residual;
         p.inlier = p.confident && p.residual.abs() <= opts.tolerance;
@@ -126,4 +127,44 @@ pub fn verify(
     worst.sort_by(|a, b| b.residual.abs().total_cmp(&a.residual.abs()));
     worst.truncate(10);
     Ok(Verification { pass: checks.iter().all(|c| c.pass), threshold_ms, checks, stats, worst, probes })
+}
+
+/// Packet hashes per stream (`ffmpeg -f streamhash`), with the given stream selection.
+fn stream_hashes(tools: &Tools, path: &Path, map: &[String]) -> Result<Vec<String>> {
+    let mut cmd = tools.ffmpeg();
+    cmd.arg("-i").arg(path).args(map).args(["-f", "streamhash", "-hash", "md5", "pipe:1"]);
+    let out = crate::tools::run_capture(&mut cmd)?;
+    Ok(String::from_utf8_lossy(&out).lines().map(|l| l.split_once(',').map_or(l, |x| x.1).to_string()).collect())
+}
+
+/// Prove that every copied stream is bit-identical: packet hashes of the target's streams (with
+/// the mux's stream selection) against the output's streams minus the new track. Streams the mux
+/// converts (`mov_text`, disc PCM) are skipped. Reads both files completely.
+pub fn integrity(tools: &Tools, target: &MediaInfo, output: &Path, progress: &dyn Progress) -> Result<Check> {
+    progress.stage("integrity: hashing target streams");
+    let mut tmap = crate::mux::target_map_args(target);
+    tmap.truncate(tmap.iter().position(|a| a == "-c").unwrap_or(tmap.len()));
+    tmap.extend(["-c".into(), "copy".into()]);
+    let a = stream_hashes(tools, &target.path, &tmap)?;
+    progress.stage("integrity: hashing output streams");
+    let omap: Vec<String> = ["-map", "0", "-map", &format!("-0:a:{}", target.audio.len()), "-c", "copy"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let b = stream_hashes(tools, output, &omap)?;
+    let converted = |h: &str| {
+        h.starts_with("s,") && target.subtitles.iter().any(|s| s.codec == "mov_text")
+            || h.starts_with("a,") && target.audio.iter().any(|t| ["pcm_dvd", "pcm_bluray"].contains(&t.codec.as_str()))
+    };
+    let compared: Vec<(&String, &String)> = a.iter().zip(&b).filter(|(x, _)| !converted(x)).collect();
+    let same = a.len() == b.len() && compared.iter().all(|(x, y)| x == y);
+    Ok(Check {
+        name: "integrity".into(),
+        pass: same,
+        detail: if same {
+            format!("{} copied streams bit-identical", compared.len())
+        } else {
+            format!("stream hashes differ ({} target vs {} output streams)", a.len(), b.len())
+        },
+    })
 }

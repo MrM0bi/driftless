@@ -10,6 +10,7 @@ pub mod features;
 pub mod fit;
 pub mod lang;
 pub mod mux;
+pub mod pipeline;
 pub mod plan;
 pub mod probe;
 pub mod progress;
@@ -19,7 +20,7 @@ pub mod verify;
 pub mod xcorr;
 
 pub use analyze::{Analysis, AnalyzeOptions, analyze};
-pub use plan::{Plan, Speed};
+pub use plan::{Codec, Plan, PlanOptions, Speed};
 pub use probe::{MediaInfo, probe};
 pub use progress::{Event, Progress};
 pub use rational::Rational;

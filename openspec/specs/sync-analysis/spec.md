@@ -44,6 +44,25 @@ and SHALL place each boundary by comparing short-window correlation under both o
 - **WHEN** the offset changes by 90 ms halfway through the film
 - **THEN** two segments are reported with their offsets and a boundary between the neighbouring probes
 
+### Requirement: Steps are cut in quiet spots
+
+The system SHALL move each segment boundary to the quietest 300 ms of the dub track (measured on
+both sides of the splice) within ±3 s of the located step, without crossing the probes that
+measured either offset.
+
+#### Scenario: Step inside dialogue
+- **WHEN** the located step falls on speech and a pause lies within 3 s
+- **THEN** the boundary moves into the pause
+
+### Requirement: Audio-only donors
+
+The system SHALL accept a donor without video (an audio file); speed candidates then come from the
+known conversions only.
+
+#### Scenario: Extracted dub track
+- **WHEN** the donor is an `.m4a` holding the dub
+- **THEN** the analysis gives the same result as for the release it came from
+
 ### Requirement: Analysis is read-only and machine-readable
 
 `analyze` SHALL NOT write anything except the envelope cache, and SHALL print the full analysis and

@@ -61,8 +61,16 @@ line. Sub-sample peak by parabolic interpolation. A probe is *confident* with r 
 - Step placement: between the last probe of one level and the first of the next, a 4 s window slides
   in 0.25 s steps; at each position the correlation under the old and new offset is compared and the
   split maximising "old fits before, new fits after" wins.
+- Quiet cut: the step then moves to the quietest 300 ms of the dub (both sides of the splice) within
+  ±3 s, never past the probes that measured either offset, so a splice lands in a pause instead of
+  mid-word. The dub's envelope is decoded separately when the analysis ran on an anchor track.
 
 ## 5. Render + mux
+
+Codec choice (`--codec auto`): when speed is 1, there is a single segment and the offset is not
+negative, the donor packets are stream-copied with shifted timestamps (`-itsoffset`), lossless and
+fast. Otherwise the dub is re-encoded: FLAC by default, AAC/AC3/E-AC3/Opus on request, at 48 kHz
+unless told otherwise.
 
 ```
 ffmpeg #1: donor track -> async/first_pts=0 -> exact stretch -> f32 PCM ─┐
@@ -75,8 +83,12 @@ ffmpeg #2: target (-map 0 -map -0:d, -c copy) + PCM -> FLAC -> output.partial.mk
   to `atempo`.
 - The router places samples on the target timeline (silence before the donor starts / after it ends)
   and stops at the target's duration.
-- All target streams are copied; data streams are dropped (Matroska cannot hold them); `mov_text`
-  subtitles become SRT. The new track gets language (ISO 639-2/B) and title, not the default flag.
+- All target streams are copied; data streams and embedded cover images are dropped (Matroska cannot
+  hold the first, ffmpeg would turn the second into video tracks); `mov_text` subtitles become SRT;
+  DVD/Blu-ray PCM becomes FLAC. Chapters and global metadata come from the target.
+- The new track gets language (ISO 639-2/B) and title; with `--default` it becomes the default audio
+  track (only the default flag of the others is cleared; forced/comment flags stay).
+- The partial file is a dotfile, so media servers never pick up an unverified file.
 
 ## 6. Verification
 
@@ -88,5 +100,8 @@ Pass requires all of:
   duration within 2 s of the target;
 - at least 20 (and 25 % of) probes confident;
 - >= 90 % of confident probes within the threshold (default 40 ms) and the median within half of it.
+
+With a nudge the expected offset is the nudge, not 0. `--integrity` adds a packet-hash comparison
+of every copied stream (target vs output).
 
 On failure the partial output is deleted (or kept as `*.FAILED.mkv` with `--keep-failed`).

@@ -6,6 +6,8 @@ pub enum Event {
     Stage(String),
     Fraction(f64),
     Info(String),
+    /// A fine probe was measured (analysis or verification), for live plots.
+    Probe(crate::analyze::Probe),
 }
 
 /// Receiver of progress events. Must be cheap; it is called from worker loops.
@@ -20,7 +22,25 @@ pub trait Progress: Sync {
     fn info(&self, s: &str) {
         self.event(Event::Info(s.to_string()));
     }
+    /// Polled by long loops; returning true aborts the operation with [`Cancelled`].
+    fn cancelled(&self) -> bool {
+        false
+    }
+    /// Error out if cancellation was requested.
+    fn check(&self) -> anyhow::Result<()> {
+        if self.cancelled() { Err(Cancelled.into()) } else { Ok(()) }
+    }
 }
+
+/// Error returned when the user cancelled.
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
 
 /// Discards every event.
 pub struct Silent;
