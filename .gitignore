@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+
+# Media never enters the repo (test sets live outside, see docs/testing.md).
+*.mkv
+*.mp4
+*.m4a
+*.ac3
+*.eac3
+*.flac
+*.wav
+*.mka
+
+# Working notes (OpenSpec changes are not committed; openspec/specs is the truth).
+openspec/changes/
+
+report.json

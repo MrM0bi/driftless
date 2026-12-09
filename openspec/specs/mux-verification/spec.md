@@ -1,0 +1,35 @@
+# mux-verification Specification
+
+## Purpose
+Prove the output is in sync by re-measuring it, independently of how it was produced.
+
+## Requirements
+
+### Requirement: Sync is re-measured over the whole runtime
+
+Verification SHALL decode the output's new track on its container timeline and probe it against
+the target's reference track every 10 s, and SHALL pass only when at least 20 probes (and 25 % of
+all) are confident, at least 90 % of confident probes are within the threshold (default 40 ms) and
+their median is within half the threshold.
+
+#### Scenario: Lost delay is caught
+- **WHEN** the muxed track lost its start delay
+- **THEN** the probes show the delay as residual and verification fails
+
+### Requirement: Container layout is checked
+
+Verification SHALL check the audio track count (target + 1), that the video stream matches the
+target's (codec, size, frame rate), the language tag, and that the duration is within 2 s.
+
+#### Scenario: Language normalisation
+- **WHEN** the plan says `de` and the container stores `ger`
+- **THEN** the language check passes
+
+### Requirement: Existing files can be verified
+
+`driftless verify OUTPUT --target TARGET` SHALL run the same checks on any muxed file (default: its
+last audio track) and exit 0 on pass, 2 on fail.
+
+#### Scenario: Checking a third-party mux
+- **WHEN** verify runs on another tool's output
+- **THEN** it reports the residual statistics and the worst probes

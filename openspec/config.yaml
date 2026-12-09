@@ -1,0 +1,7 @@
+schema: spec-driven
+
+context: |
+  driftless: Rust workspace (driftless-core library, driftless-cli). Adds a dub track from a donor
+  release to a target release in sync, without re-encoding video, and verifies the output.
+  ffmpeg/ffprobe are subprocesses only. Every change MUST follow docs/implementation-checklist.md.
+  Never commit media; test sets are described in docs/testing.md.

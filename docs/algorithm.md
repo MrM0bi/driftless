@@ -1,0 +1,92 @@
+# Algorithm
+
+How driftless finds and applies the sync. Constants live in `crates/driftless-core/src/analyze.rs`
+and `decode.rs`; this page explains why they are what they are.
+
+## Timeline model
+
+```
+target_time = donor_time / speed + offset(segment)
+```
+
+`speed` is the playback factor applied to the donor audio (`1001/1000` = play 0.1 % faster).
+`offset` is constant within a segment; segments exist when the two releases differ by small edits
+(reel changes, re-cut credits). Times are container times of the audio streams: every decode uses
+`aresample=async=1:first_pts=0`, so sample 0 is container time 0 and start delays survive.
+
+## 1. Features
+
+- ffmpeg decodes one audio track to mono 8 kHz f32, high-passed at 100 Hz. The resampler's
+  anti-alias filter supplies the upper edge (~3.8 kHz): the band where dialogue-independent music
+  and effects (the M&E stem both mixes share) carry most transients.
+- Envelope: log energy over 2 ms windows at a 1 ms hop, floor -70 dB. Envelopes, not waveforms,
+  because the dub's dialogue differs from the original's; raw waveform correlation collapses in
+  dialogue scenes while energy transients of the shared M&E stem still line up.
+- Detrending (subtract a centred moving average: 250 ms fine, 500 ms coarse) removes level and mix
+  differences, leaving transients.
+- Envelopes are cached (`<cache dir>/driftless/env-<hash>.f32`, keyed on path, size, mtime, track and
+  envelope version). Decoding a 2 h UHD file over a network mount takes 40-140 s; the cache makes
+  re-runs and the verification's target decode free. `--no-cache` disables it.
+
+## 2. Coarse search (speed + rough offset)
+
+No manual pre-alignment. For each speed candidate:
+
+1. Warp the 100 Hz donor envelope onto the target time scale (`y(t) = x(t * speed)`).
+2. Cut 24 windows of 60 s spread across the donor; locate each in the **whole** target envelope with
+   FFT normalised cross-correlation (Pearson per lag, `xcorr.rs`).
+3. Keep matches with r >= 0.15 and peak ratio >= 1.1; find the largest cluster of offsets within
+   ±150 ms. Score = summed r of the cluster.
+
+Candidates: the frame-rate ratio `target_fps / donor_fps` first, then the known conversions
+(1, 1001/1000, 1000/1001, 25/24, 24/25, 25/23.976, 23.976/25). The best score wins; the fps-derived
+candidate only wins ties. A wrong speed smears the 60 s windows and scatters the offsets, so the
+right one stands out (Southpaw: 19/24 windows agree vs 2/24; Wild Robot: 21/24 vs 1/24).
+
+## 3. Fine probes
+
+A 15 s window every 10 s along the warped 1 kHz donor envelope, searched within ±2 s of the coarse
+line. Sub-sample peak by parabolic interpolation. A probe is *confident* with r >= 0.25, peak ratio
+>= 1.15 and the peak not on the search edge. Typical precision on confident probes: under 1 ms.
+
+## 4. Fit
+
+- RANSAC on (target time, residual) of the confident probes, weighted by r, tolerance 30 ms, once
+  with slope 0 and once with a free slope.
+- The exact candidate speed is kept unless the free slope implies drift beyond 250 ms over the
+  runtime **and** explains clearly more probes. Edit steps otherwise tilt the line to a bogus speed.
+- Segments: the time-ordered residuals are split into levels: a new level starts when at least
+  2 consecutive confident probes agree within 8 ms and sit more than 15 ms from the current level.
+  Isolated deviating probes are outliers. The level follows slow creep (median of its last 15 probes).
+- Step placement: between the last probe of one level and the first of the next, a 4 s window slides
+  in 0.25 s steps; at each position the correlation under the old and new offset is compared and the
+  split maximising "old fits before, new fits after" wins.
+
+## 5. Render + mux
+
+```
+ffmpeg #1: donor track -> async/first_pts=0 -> exact stretch -> f32 PCM ─┐
+driftless: per output sample, pick the segment, read donor sample n - offset; 10 ms crossfade at steps
+ffmpeg #2: target (-map 0 -map -0:d, -c copy) + PCM -> FLAC -> output.partial.mkv
+```
+
+- Exact stretch for `p/q`: `aresample=B, asetrate=B*p/q, aresample=<donor rate>` with `B` a multiple
+  of `q` near 48 kHz, so all rates are integers and the ratio is exact. Non-standard factors fall back
+  to `atempo`.
+- The router places samples on the target timeline (silence before the donor starts / after it ends)
+  and stops at the target's duration.
+- All target streams are copied; data streams are dropped (Matroska cannot hold them); `mov_text`
+  subtitles become SRT. The new track gets language (ISO 639-2/B) and title, not the default flag.
+
+## 6. Verification
+
+The output's new track is decoded like any other track (container time, so a lost delay shows up)
+and probed against the target's reference track with speed 1 and offset 0, every 10 s.
+Pass requires all of:
+
+- audio track count = target + 1, video stream identical (codec, size, fps), language tag as planned,
+  duration within 2 s of the target;
+- at least 20 (and 25 % of) probes confident;
+- >= 90 % of confident probes within the threshold (default 40 ms) and the median within half of it.
+
+On failure the partial output is deleted (or kept as `*.FAILED.mkv` with `--keep-failed`).
