@@ -66,4 +66,3 @@ CI (`.github/workflows/ci.yml`): fmt, clippy, tests on Linux and Windows.
 | Roadmap (phases 1-4) and open ideas | `docs/roadmap.md` |
 | Change workflow | `docs/implementation-checklist.md` |
 | Behaviour specs | `openspec/specs/<capability>/spec.md` |
-| Commit / PR prompts | `.pi/prompts/`, `.agents/skills` (`.claude/skills` links there) |
