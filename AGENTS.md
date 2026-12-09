@@ -54,7 +54,8 @@ cargo test -p driftless-cli --test media -- --ignored   # real-media regression 
 scripts/media-test.sh          # full mux + verify on both test sets
 ```
 
-CI (`.github/workflows/ci.yml`): fmt, clippy, tests on Linux and Windows.
+CI (Woodpecker, `.woodpecker.yaml`): fmt, clippy, tests on Linux, a Windows cross-build (mingw,
+`x86_64-pc-windows-gnu`, clippy + release build) and the conventional PR title.
 
 ## Where detail lives
 

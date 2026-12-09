@@ -1,0 +1,77 @@
+# driftless CI: Woodpecker.
+# PRs and pushes to main: fmt, clippy, tests (Linux) and a Windows cross-build (x86_64-pc-windows-gnu,
+# mingw) so the code keeps compiling for Windows. PRs additionally: conventional PR title.
+# No release automation yet (docs/implementation-checklist.md, phase 5).
+
+when:
+  - event: pull_request
+  - event: push
+    branch: main
+
+variables:
+  - &rust rust:1
+  # Registry and build output live in the workspace so later steps reuse what earlier ones fetched.
+  - &env
+    CARGO_HOME: .cargo
+    CARGO_TERM_COLOR: always
+
+steps:
+  fetch:
+    image: *rust
+    environment: *env
+    commands:
+      - cargo fetch --locked
+
+  fmt:
+    image: *rust
+    depends_on: [fetch]
+    environment: *env
+    commands:
+      - rustup component add rustfmt
+      - cargo fmt --all --check
+
+  clippy:
+    image: *rust
+    depends_on: [fetch]
+    environment: *env
+    commands:
+      - rustup component add clippy
+      - cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    image: *rust
+    # After clippy: both use target/, and sequential reuse beats two parallel cold builds.
+    depends_on: [clippy]
+    environment: *env
+    commands:
+      - cargo test --locked
+
+  windows:
+    image: *rust
+    depends_on: [fetch]
+    environment:
+      CARGO_HOME: .cargo
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: target-windows
+    commands:
+      - apt-get update -qq && apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
+      - rustup target add x86_64-pc-windows-gnu
+      - rustup component add clippy
+      - cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - cargo build --locked --release --target x86_64-pc-windows-gnu -p driftless-cli
+      - ls -l target-windows/x86_64-pc-windows-gnu/release/driftless.exe
+
+  pr-title:
+    image: alpine
+    when:
+      event: pull_request
+    commands:
+      - |
+        # Woodpecker sets CI_COMMIT_MESSAGE to the PR title on pull_request events.
+        title=$(printf '%s\n' "$CI_COMMIT_MESSAGE" | head -n 1)
+        echo "PR title: $title"
+        if ! printf '%s\n' "$title" | grep -Eq '^(major|feat|fix|chore|docs|refactor|test|perf|ci|build|style|revert)(\([^)]+\))?!?: .+'; then
+          echo "Rename the PR title to a conventional commit: <type>(scope): subject"
+          echo "type: major, feat, fix, chore, docs, refactor, test, perf, ci, build, style or revert"
+          exit 1
+        fi

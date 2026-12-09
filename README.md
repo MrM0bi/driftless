@@ -45,7 +45,7 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
   override). They run as subprocesses; nothing links against ffmpeg.
 - Rust 1.85+ to build: `cargo build --release` → `target/release/driftless`.
 
-Linux and Windows are both supported targets (CI builds and tests both).
+Linux and Windows are both supported targets (CI tests on Linux and cross-builds the Windows `.exe`).
 
 ## Status
 
