@@ -65,7 +65,15 @@ pub fn verify(
         detail: out
             .video
             .as_ref()
-            .map(|v| format!("{} {}x{} @ {:?}", v.codec, v.width, v.height, v.fps.map(|f| f.to_string())))
+            .map(|v| {
+                format!(
+                    "{} {}x{} @ {} fps",
+                    v.codec,
+                    v.width,
+                    v.height,
+                    v.fps.map(|f| f.to_string()).unwrap_or("?".into())
+                )
+            })
             .unwrap_or_default(),
     });
     let got_lang = out.audio.get(new_track).and_then(|a| a.language.clone());

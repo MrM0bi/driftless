@@ -38,6 +38,13 @@ steps. Measured (Dec 2026):
 
 Segmented residual: median 0.4 ms, p95 5 ms. A single offset leaves 57 % of probes outside 30 ms.
 
+End to end (`mux`, then verification): **PASS**, 100 % of 386 confident probes within 40 ms,
+median 0.4 ms, p95 5.0 ms, max 11.2 ms.
+
+`driftless verify Southpwd_EN.DE.mkv --target Southpaw_EN.mp4` (dubmux, constant offset): **FAIL**,
+55 % within 40 ms, median 24 ms, p95 80 ms; the worst probes sit at +80-93 ms between 0:54 and 1:20,
+the edit step a single offset cannot follow.
+
 ### Set 2: The Wild Robot (reverse direction)
 
 | File | Role | Facts |
@@ -48,3 +55,6 @@ Segmented residual: median 0.4 ms, p95 5 ms. A single offset leaves 57 % of prob
 The frame rates suggest slowing the donor by 1000/1001, but **the audio runs at the target's speed**:
 speed 1 wins the coarse search 21/24 vs 1/24, and a constant offset of **-0.025 s** fits the whole
 runtime (p95 residual 0.6 ms). The donor's video was re-timed to 24 fps without touching its audio.
+
+End to end: **PASS**, 99 % of 394 confident probes within 40 ms, median 0.2 ms, p95 0.4 ms (three
+low-correlation outlier probes, worst 273 ms at r 0.30).
