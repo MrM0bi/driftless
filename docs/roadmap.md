@@ -13,7 +13,7 @@
 | 8 | expected size per added audio track, audio format visible in GUI and TUI, 16-bit FLAC from lossy donors | done |
 | 9 | `driftless TARGET DONOR...` muxes directly (no subcommand), clearer help with examples | done |
 | 10 | MCP server for AI agents (`driftless mcp`: find, probe, analyze, mux, verify, batch as jobs) | done |
-| 11 | GUI on Linux (file dialogs, show in folder, release build); macOS later | planned |
+| 11 | GUI on Linux (portal file dialogs, show in folder, narrow-window layout); macOS later | done |
 | 12 | batch queue in the GUI and TUI (the CLI has `batch`) | planned |
 | 13 | movie frames in the TUI on terminals with image support (kitty protocol, sixel) | planned |
 

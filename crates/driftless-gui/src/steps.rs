@@ -92,7 +92,7 @@ fn audio_row(
             changed = ui.checkbox(on, "").changed();
         });
         ui.label(RichText::new(id).monospace().color(theme::FAINT));
-        ui.label(RichText::new(text).color(if *on { theme::TEXT } else { theme::MUTED }));
+        let label = ui.label(RichText::new(text).color(if *on { theme::TEXT } else { theme::MUTED }));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (fill, stroke, color) = match (pill.on, pill.auto) {
                 (true, false) => (theme::SELECT, Stroke::new(1.0_f32, theme::ACCENT), theme::TEXT),
@@ -112,9 +112,7 @@ fn audio_row(
                 _ => "Use this track for the analysis (same language on both sides measures best)",
             };
             clicked = ui.add_enabled(enabled, b).on_hover_text(tip).clicked();
-            if !note.is_empty() {
-                ui.label(RichText::new(note).color(theme::MUTED));
-            }
+            row_note(ui, note, &label);
         });
     });
     (changed, clicked)
@@ -127,12 +125,27 @@ fn track_row(ui: &mut egui::Ui, on: &mut bool, id: &str, text: &str, note: &str,
             changed = ui.checkbox(on, "").changed();
         });
         ui.label(RichText::new(id).monospace().color(theme::FAINT));
-        ui.label(RichText::new(text).color(if *on { theme::TEXT } else { theme::MUTED }));
+        let label = ui.label(RichText::new(text).color(if *on { theme::TEXT } else { theme::MUTED }));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(note).color(theme::MUTED));
+            row_note(ui, note, &label);
         });
     });
     changed
+}
+
+/// A track row's note, right-aligned: shown when it fits between the track text and the row's end,
+/// otherwise moved into the track text's tooltip (narrow window, long track text).
+fn row_note(ui: &mut egui::Ui, note: &str, label: &egui::Response) {
+    if note.is_empty() {
+        return;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let w = ui.painter().layout_no_wrap(note.to_string(), font, theme::MUTED).size().x;
+    if w + 12.0 <= ui.available_width() {
+        ui.label(RichText::new(note).color(theme::MUTED));
+    } else {
+        label.clone().on_hover_text(note);
+    }
 }
 
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -195,7 +208,6 @@ fn probe_state(ui: &mut egui::Ui, info: &Option<Result<MediaInfo, String>>) -> b
     }
 }
 
-#[cfg(windows)]
 fn browse(dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     let mut d = rfd::FileDialog::new()
         .add_filter("Media", driftless_core::probe::MEDIA_EXTENSIONS)
@@ -206,7 +218,8 @@ fn browse(dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     d.pick_files().unwrap_or_default()
 }
 
-/// Drop zone with a browse button (Windows) or a path field (elsewhere).
+/// Drop zone with a browse button (the system's file dialog) and, outside Windows, a path field
+/// (for desktops without a file dialog portal).
 fn drop_zone(ui: &mut egui::Ui, app: &mut App, text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -218,7 +231,6 @@ fn drop_zone(ui: &mut egui::Ui, app: &mut App, text: &str) -> Vec<PathBuf> {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(text).color(theme::MUTED));
-                #[cfg(windows)]
                 if ui.button("Browse…").clicked() {
                     out = browse(app.settings.last_dir.as_deref());
                 }
@@ -630,7 +642,6 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
         vec2(ui.available_width(), 28.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
-            #[cfg(windows)]
             if ui.add_enabled(!busy, egui::Button::new("Save as…")).clicked() {
                 let mut dlg = rfd::FileDialog::new().add_filter("Matroska", &["mkv"]);
                 if let Some(dir) = plan.output.parent() {
@@ -1183,12 +1194,5 @@ fn result_card(ui: &mut egui::Ui, app: &mut App, r: &driftless_core::pipeline::M
 }
 
 fn open_folder(file: &std::path::Path) {
-    let dir = file.parent().unwrap_or(file);
-    #[cfg(windows)]
-    let _ = driftless_core::tools::command(std::path::Path::new("explorer"))
-        .arg(format!("/select,{}", file.display()))
-        .spawn();
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    let _ = dir;
+    driftless_core::tools::reveal(file);
 }

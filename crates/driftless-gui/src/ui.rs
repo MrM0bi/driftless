@@ -527,25 +527,41 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
             // Centre: nudge of the dub's donor (whole dub or the segment under the playhead).
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let room = strip - left_w - right_w - 24.0;
-                let want = 330.0;
+                // Three widths: label + scope + steppers, the scope without the label, steppers only.
+                // Below that the nudge lives in the analysis panel alone.
+                let (want, label, scope_w) = match room {
+                    r if r >= 330.0 => (330.0, true, 100.0),
+                    r if r >= 240.0 => (240.0, false, 78.0),
+                    r if r >= 150.0 => (150.0, false, 0.0),
+                    _ => return,
+                };
                 ui.add_space(((room - want) / 2.0).max(8.0));
                 let Some(i) = donor.filter(|i| *i < app.donors.len()) else {
-                    ui.label(RichText::new("Nudge appears with a dub").color(theme::FAINT));
+                    if label {
+                        ui.label(RichText::new("Nudge appears with a dub").color(theme::FAINT));
+                    }
                     return;
                 };
                 let busy = app.busy();
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.label(RichText::new(format!("Nudge D{}", i + 1)).color(theme::MUTED));
+                    if label {
+                        ui.label(RichText::new(format!("Nudge D{}", i + 1)).color(theme::MUTED));
+                    }
                     let scope = if app.nudge_segment { segment.map(|k| format!("segment {}", k + 1)) } else { None };
-                    egui::ComboBox::from_id_salt("nudge-scope")
-                        .width(100.0)
-                        .selected_text(scope.clone().unwrap_or_else(|| "whole dub".into()))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut app.nudge_segment, false, "whole dub");
-                            ui.add_enabled_ui(segment.is_some(), |ui| {
-                                ui.selectable_value(&mut app.nudge_segment, true, "segment at playhead");
-                            });
-                        });
+                    if scope_w > 0.0 {
+                        let short = |s: String| if label { s } else { s.replace("segment ", "seg. ").replace("whole dub", "whole") };
+                        egui::ComboBox::from_id_salt("nudge-scope")
+                            .width(scope_w)
+                            .selected_text(short(scope.clone().unwrap_or_else(|| "whole dub".into())))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut app.nudge_segment, false, "whole dub");
+                                ui.add_enabled_ui(segment.is_some(), |ui| {
+                                    ui.selectable_value(&mut app.nudge_segment, true, "segment at playhead");
+                                });
+                            })
+                            .response
+                            .on_hover_text(format!("Nudge D{}: the whole dub or the segment at the playhead", i + 1));
+                    }
                     let d = &mut app.s.donors[i];
                     let value: &mut f64 = match (app.nudge_segment, segment) {
                         (true, Some(k)) => {

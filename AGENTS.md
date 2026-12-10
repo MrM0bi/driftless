@@ -3,7 +3,7 @@
 **Project:** add the dub from one release of a film (the *donor*) to a better release (the *target*),
 in sync, without re-encoding the video, and verify the result automatically. Rust workspace:
 `driftless-core` (library), `driftless-cli` (clap CLI + ratatui TUI in `src/tui/`), `driftless-gui`
-(egui/eframe desktop GUI, Windows-first).
+(egui/eframe desktop GUI, Windows and Linux).
 
 **Keep docs current, but keep this file small.** Update it only when a rule, command, pitfall or
 pointer-table row changes. Detail lives in `docs/` (Tier 1) and `openspec/specs/` (behaviour truth,

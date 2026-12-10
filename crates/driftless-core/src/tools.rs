@@ -51,6 +51,26 @@ pub fn command(program: &Path) -> Command {
     c
 }
 
+/// Show `file` in the system's file manager: selected in Explorer (Windows) or Finder (macOS), its
+/// folder opened elsewhere (`xdg-open`). Fire and forget.
+pub fn reveal(file: &Path) {
+    let dir = file.parent().unwrap_or(file);
+    let mut c = if cfg!(windows) {
+        let mut c = command(Path::new("explorer"));
+        c.arg(format!("/select,{}", file.display()));
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = command(Path::new("open"));
+        c.arg("-R").arg(file);
+        c
+    } else {
+        let mut c = command(Path::new("xdg-open"));
+        c.arg(dir);
+        c
+    };
+    let _ = c.stdin(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
 /// MKVToolNix's default install folder on Windows (it does not add itself to PATH).
 fn mkvtoolnix_default() -> Option<PathBuf> {
     if !cfg!(windows) {

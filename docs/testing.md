@@ -103,6 +103,11 @@ cmd.exe /c smoke.bat   # sets DRIFTLESS_GUI_SMOKE=C:\Temp\smoke, optional _PLAY=
 # C:\Temp\smoke: sources.bmp, analyzed.bmp, playing.bmp, output.bmp, muxed.bmp, log.txt
 ```
 
+The Linux GUI runs the same smoke mode on WSLg (`DISPLAY=:0`, screenshots at the default 1440×900,
+where the player bar is narrowest): 2026-12-10, Southpaw, analysis and playback from the cut scene
+with the picture within 25 ms of the clock (position 7175.38 s, frame 7175.37 s). WSL has no ALSA
+route to its PulseAudio server, so the player runs on its silent clock there.
+
 Results (2026-12-09, Windows 11):
 
 - **Southpaw, CLI** (`driftless.exe mux`): same analysis as on Linux (speed 1001/1000, seven

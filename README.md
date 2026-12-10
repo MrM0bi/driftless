@@ -31,7 +31,7 @@ Details: [docs/algorithm.md](docs/algorithm.md).
 
 ## Usage
 
-**Windows GUI:** start `driftless-gui.exe` (or `driftless-gui TARGET DONOR...`). Three steps: drop
+**GUI (Windows, Linux):** start `driftless-gui.exe` / `driftless-gui` (or with `TARGET DONOR...`). Three steps: drop
 the target and one or more donors and tick the tracks you want; *Analyze* and check the listed spots
 in the built-in player (target picture with the dub, the original audio, or both alternating); pick
 the output's default track and *Mux + verify*.
@@ -61,7 +61,8 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
   Windows executables from Linux: `scripts/windows-build.sh` (cargo-zigbuild, no mingw needed).
 
 Linux and Windows are both supported targets (CI tests on Linux and type-checks the Windows target).
-The GUI also runs on Linux; file dialogs are Windows-only there, paths are typed or dropped.
+The GUI runs on Linux too (X11 or Wayland; file dialogs through the XDG desktop portal, paths can also
+be typed or dropped; audio through ALSA, which PipeWire and PulseAudio provide). macOS is planned.
 
 ## Status
 

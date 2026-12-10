@@ -2,8 +2,9 @@
 
 ## Purpose
 A native desktop front end (egui/eframe) over the same core pipeline as the CLI and TUI, built for
-inspecting every film before muxing. Windows is the main target: one `.exe` without a console window
-and without extra DLLs.
+inspecting every film before muxing. Windows and Linux are targets: on Windows one `.exe` without a
+console window and without extra DLLs, on Linux one binary (X11 or Wayland; file dialogs through the
+XDG desktop portal). macOS later.
 
 ## Requirements
 
@@ -36,7 +37,8 @@ to Sources.
 
 ### Requirement: Sources with per-track ticks
 
-Files SHALL be added by native dialog (Windows), path entry (elsewhere), dropping onto the window
+Files SHALL be added by native dialog, path entry (outside Windows, for desktops without a dialog
+portal), dropping onto the window
 or command-line arguments (first the target, then donors). Each file SHALL be a card with one
 checkbox per audio and subtitle track and, per audio track, an "analysis" mark for the track the
 measurement uses on that side (automatic by default: a language both sides share; pinning one
@@ -111,7 +113,7 @@ start playback 10 s before it.
 
 ### Requirement: Output and verification
 
-The output step SHALL show the file (name, folder, Save as on Windows), the tracks in output order
+The output step SHALL show the file (name, folder, Save as), the tracks in output order
 with a "default" switch per audio track and, per track (target and added), a language combo box
 (type-to-filter, Enter picks; known languages and Undetermined) and an editable title, the expected
 size of each added audio track, the audio format (every codec with what the added audio would come

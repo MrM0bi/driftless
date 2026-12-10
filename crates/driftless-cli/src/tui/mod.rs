@@ -1129,18 +1129,7 @@ fn parse_paths(s: &str) -> Vec<PathBuf> {
 }
 
 fn open_folder(file: &std::path::Path) {
-    let dir = file.parent().unwrap_or(file);
-    #[cfg(windows)]
-    let _ = driftless_core::tools::command(std::path::Path::new("explorer"))
-        .arg(format!("/select,{}", file.display()))
-        .spawn();
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open")
-        .arg(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let _ = dir;
+    driftless_core::tools::reveal(file);
 }
 
 #[cfg(test)]
