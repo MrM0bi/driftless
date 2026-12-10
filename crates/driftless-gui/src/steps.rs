@@ -420,16 +420,17 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn progress(ui: &mut egui::Ui, app: &mut App) {
+pub fn progress(ui: &mut egui::Ui, app: &mut App) {
     card(ui, |ui| {
         ui.label(if app.stage.is_empty() { "starting…".to_string() } else { app.stage.clone() });
         ui.add(egui::ProgressBar::new(app.fraction.clamp(0.0, 1.0) as f32).desired_height(6.0));
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Previous steps stay as they are; the output is written only if it verifies.")
-                    .color(theme::FAINT)
-                    .size(11.5),
-            );
+            let note = if app.phase == Phase::Batch {
+                "Each output is written only if it verifies; Cancel stops the queue."
+            } else {
+                "Previous steps stay as they are; the output is written only if it verifies."
+            };
+            ui.label(RichText::new(note).color(theme::FAINT).size(11.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(theme::secondary("Cancel")).clicked() {
                     app.cancel();

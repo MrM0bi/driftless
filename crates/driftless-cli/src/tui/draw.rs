@@ -5,8 +5,9 @@
 use super::panel::{self, Item};
 use super::theme::{self, bold, fg};
 use super::{App, Hit, Popup};
+use driftless_core::batch::{Match, Status};
 use driftless_core::report::hms;
-use driftless_core::session::{Phase, Step};
+use driftless_core::session::{self, Drift, Mode, Phase, Step};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
@@ -41,9 +42,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     panel(buf, app, Rect::new(1, body.y, pw - 2, body.height));
     let right = Rect::new(pw + 1, body.y, area.width - pw - 1, body.height);
-    let strip_h = strip(buf, app, right);
-    hline(buf, right.x, right.y + strip_h, right.width, None);
-    timeline(buf, app, Rect::new(right.x, right.y + strip_h + 1, right.width, right.height - strip_h - 1));
+    if app.s.mode == Mode::Batch {
+        pair_detail(buf, app, right);
+    } else {
+        let strip_h = strip(buf, app, right);
+        hline(buf, right.x, right.y + strip_h, right.width, None);
+        timeline(buf, app, Rect::new(right.x, right.y + strip_h + 1, right.width, right.height - strip_h - 1));
+    }
     let fy = area.height - 2;
     let mut b = String::new();
     b.push_str(&"─".repeat(area.width as usize));
@@ -91,12 +96,24 @@ fn span_w(s: &str) -> u16 {
 
 fn header(buf: &mut Buffer, app: &mut App, r: Rect) {
     fill(buf, r, theme::BAR);
-    let mut x = put(buf, 1, r.y, "driftless", bold(theme::TEXT)) + 3;
-    let steps = [
-        (Step::Sources, "Sources", KeyCode::F(2)),
-        (Step::Analysis, "Analysis", KeyCode::F(3)),
-        (Step::Output, "Output and verify", KeyCode::F(4)),
-    ];
+    let mut x = put(buf, 1, r.y, "driftless", bold(theme::TEXT)) + 2;
+    // Mode switch: one film or a batch of folders (F7).
+    let x0 = x;
+    for (mode, name) in [(Mode::Single, " Single "), (Mode::Batch, " Batch ")] {
+        let st = if app.s.mode == mode { theme::primary() } else { theme::chip() };
+        x = put(buf, x, r.y, name, st);
+    }
+    app.hits.push((Rect::new(x0, r.y, x - x0, 1), Hit::Key(KeyCode::F(7))));
+    x += 3;
+    let steps = if app.s.mode == Mode::Batch {
+        vec![]
+    } else {
+        vec![
+            (Step::Sources, "Sources", KeyCode::F(2)),
+            (Step::Analysis, "Analysis", KeyCode::F(3)),
+            (Step::Output, "Output and verify", KeyCode::F(4)),
+        ]
+    };
     for (k, (step, name, key)) in steps.into_iter().enumerate() {
         let cur = app.s.step == step;
         let done =
@@ -123,7 +140,11 @@ fn header(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
     // Right: progress while working, else the status.
     let status: Vec<(String, Style)> = if app.s.busy() {
-        let what = if app.s.phase == Phase::Analyzing { "Analyzing" } else { "Muxing" };
+        let what = match app.s.phase {
+            Phase::Analyzing => "Analyzing",
+            Phase::Batch => "Queue",
+            _ => "Muxing",
+        };
         let f = app.s.fraction.clamp(0.0, 1.0);
         let n = 16usize;
         let done = (f * n as f64).round() as usize;
@@ -137,6 +158,14 @@ fn header(buf: &mut Buffer, app: &mut App, r: Rect) {
             (format!("{stage}  "), fg(theme::MUTED)),
             (el, fg(theme::FAINT)),
         ]
+    } else if app.s.mode == Mode::Batch {
+        let (waiting, done) = app.s.folders.counts();
+        let n = waiting + done;
+        let mut v = vec![(format!("{n} pair{} · {done} done", if n == 1 { "" } else { "s" }), fg(theme::MUTED))];
+        if let Some((_, d)) = &app.s.last_job {
+            v.push((format!("  took {}", short_dur(d.as_secs_f64())), fg(theme::FAINT)));
+        }
+        v
     } else if let Some(res) = &app.s.result {
         let mut v = vec![if res.pass {
             (" PASS ".to_string(), Style::new().fg(theme::ON_ACCENT).bg(theme::GOOD).add_modifier(Modifier::BOLD))
@@ -183,7 +212,21 @@ fn short_dur(s: f64) -> String {
 }
 
 fn footer(buf: &mut Buffer, app: &mut App, r: Rect) {
+    let folders = app.s.mode == Mode::Batch;
     let keys: Vec<(&str, &str, KeyCode)> = match (app.s.busy(), app.s.step) {
+        (false, _) if folders => vec![
+            ("↑↓", "move", KeyCode::Down),
+            ("a", "add folder", KeyCode::Char('a')),
+            ("Del", "remove", KeyCode::Delete),
+            ("Space", "change", KeyCode::Char(' ')),
+            ("F6", "run queue", KeyCode::F(6)),
+            ("F7", "single", KeyCode::F(7)),
+            ("?", "help", KeyCode::Char('?')),
+            ("q", "quit", KeyCode::Char('q')),
+        ],
+        (true, _) if folders => {
+            vec![("Esc", "cancel", KeyCode::Esc), ("F8", "log", KeyCode::F(8)), ("q", "quit", KeyCode::Char('q'))]
+        }
         (true, _) => vec![
             ("Esc", "cancel", KeyCode::Esc),
             ("←→", "5 s", KeyCode::Right),
@@ -197,6 +240,7 @@ fn footer(buf: &mut Buffer, app: &mut App, r: Rect) {
             ("a", "add file", KeyCode::Char('a')),
             ("Del", "remove", KeyCode::Delete),
             ("F5", "analyze", KeyCode::F(5)),
+            ("F7", "batch", KeyCode::F(7)),
             ("?", "help", KeyCode::Char('?')),
             ("q", "quit", KeyCode::Char('q')),
         ],
@@ -295,6 +339,121 @@ fn panel(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
     if app.scroll < max_scroll {
         put(buf, r.right().saturating_sub(2), r.bottom() - 1, "▼", fg(theme::FAINT));
+    }
+}
+
+// ---- pair detail (batch mode) --------------------------------------------------------------------
+
+/// A row's status word and its style (as in the GUI's badges).
+pub fn status_word(row: &session::BatchRow) -> (&'static str, Style) {
+    let solid = |c: Color| Style::new().fg(theme::ON_ACCENT).bg(c).add_modifier(Modifier::BOLD);
+    match row.state.outcome() {
+        _ if !row.paired() => ("unpaired", Style::new().fg(theme::WARN_TEXT).bg(theme::WARN_BG)),
+        None if row.state.running() => ("running", theme::primary()),
+        None => ("waiting", theme::chip()),
+        Some(o) => match o.status {
+            Status::Pass => ("PASS", solid(theme::GOOD)),
+            Status::Fail => ("FAIL", solid(theme::BAD)),
+            Status::Error => ("error", Style::new().fg(theme::BAD).bg(theme::BAD_BG)),
+            Status::Skip => ("skipped", theme::chip()),
+            Status::Unpaired => ("unpaired", Style::new().fg(theme::WARN_TEXT).bg(theme::WARN_BG)),
+            Status::WouldMux => ("planned", theme::chip()),
+        },
+    }
+}
+
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+    }
+}
+
+/// The selected pair (the cursor's, else the running one, else the first): its donors and how they
+/// were matched, what became of it, and after a mux the drift graph per donor, before and after.
+fn pair_detail(buf: &mut Buffer, app: &mut App, r: Rect) {
+    let r = Rect::new(r.x + 1, r.y, r.width.saturating_sub(2), r.height);
+    let f = &app.s.folders;
+    if f.rows.is_empty() {
+        let text = match (&f.targets, f.donors.is_empty()) {
+            (None, _) => "Choose a target folder and a donor folder (a); the pairs appear on the left.",
+            (Some(_), true) => "Add a donor folder (a) to pair the targets.",
+            (Some(_), false) => "No media files in the target folder yet. Add them, then Pair again.",
+        };
+        put(buf, r.x, r.y + 1, text, fg(theme::FAINT));
+        return;
+    }
+    let Some(k) = app.selected_pair() else { return };
+    let row = &f.rows[k];
+    let w = r.width as usize;
+    let (word, st) = status_word(row);
+    let x = put(buf, r.x, r.y, &format!(" {word} "), st);
+    put(buf, x + 1, r.y, &cut(&row.name(), w.saturating_sub(12)), bold(theme::TEXT));
+    let mut y = r.y + 2;
+    for (i, slot) in row.donors.iter().enumerate() {
+        let x = put(buf, r.x, y, &format!("D{} ", i + 1), bold(theme::donor(i)));
+        match slot {
+            Ok((p, m)) => {
+                let x = put(buf, x, y, &cut(&driftless_core::report::name(p), w.saturating_sub(24)), fg(theme::TEXT_2));
+                let (note, c) = match m {
+                    Match::Similar => ("similar title: check it", theme::WARN_TEXT),
+                    other => (other.word(), theme::FAINT),
+                };
+                put(buf, x + 2, y, note, fg(c));
+            }
+            Err(e) => {
+                put(buf, x, y, &cut(e, w.saturating_sub(4)), fg(theme::WARN_TEXT));
+            }
+        }
+        y += 1;
+    }
+    if !row.donors.is_empty() && !app.s.busy() {
+        put(buf, r.x, y, "Enter on the pair chooses its files", fg(theme::FAINT));
+        y += 1;
+    }
+    y += 1;
+    if row.state.running() {
+        let fr = app.s.fraction.clamp(0.0, 1.0);
+        let done = (fr * 16.0).round() as usize;
+        let mut bx = put(buf, r.x, y, &"█".repeat(done), fg(theme::ACCENT));
+        bx = put(buf, bx, y, &"░".repeat(16 - done), fg(theme::LINE));
+        put(buf, bx + 2, y, &cut(&app.s.stage, w.saturating_sub(20)), fg(theme::MUTED));
+        y += 2;
+    }
+    let Some(o) = row.state.outcome() else { return };
+    let c = match o.status {
+        Status::Fail | Status::Error => theme::BAD,
+        _ => theme::TEXT_2,
+    };
+    for l in panel::wrap(&o.detail, w).into_iter().take(3) {
+        put(buf, r.x, y, &l, fg(c));
+        y += 1;
+    }
+    if let (Some(out), Status::Pass) = (&o.output, o.status) {
+        put(buf, r.x, y, &cut(&out.display().to_string(), w), fg(theme::FAINT));
+        y += 1;
+    }
+    let Some(m) = &o.measured else { return };
+    y += 1;
+    let n = m.analyses.len().max(1) as u16;
+    let room = r.bottom().saturating_sub(y);
+    let each = room / n;
+    if each < 5 {
+        return;
+    }
+    for i in 0..m.analyses.len() {
+        let Some(d) = session::outcome_drift(o, i) else { continue };
+        let top = y + each * i as u16;
+        put(buf, r.x, top, &format!("D{} drift, ms", i + 1), fg(theme::TEXT_2));
+        let x = put(buf, r.x + 16, top, "⠿", fg(theme::GOOD));
+        let x = put(buf, x + 1, top, "after mux  ", fg(theme::FAINT));
+        let x = put(buf, x, top, "⠿", fg(theme::PROBE_DIM));
+        put(buf, x + 1, top, "analysis", fg(theme::FAINT));
+        let plot = Rect::new(r.x, top + 1, r.width, each.saturating_sub(2));
+        let map = Map { x0: r.x + 7, w: r.width.saturating_sub(8), view: (0.0, m.duration) };
+        let edges: Vec<f64> = m.analyses[i].segments.iter().skip(1).map(|s| s.start).collect();
+        plot_drift(buf, &d, session::drift_range(&d, true), (0.0, m.duration), &map, plot, theme::donor(i), &edges);
     }
 }
 
@@ -700,18 +859,40 @@ fn drift(buf: &mut Buffer, app: &mut App, m: &Map, i: usize, r: Rect) {
         put(buf, m.x0 + 2, r.y + r.height / 2, "the measurements appear here during the analysis", fg(theme::FAINT));
         return;
     }
-    let (lo, hi) = app.s.drift_fit(i);
+    let edges: Vec<f64> = app
+        .s
+        .donors
+        .get(i)
+        .and_then(|x| x.analysis.as_ref())
+        .map(|a| a.segments.iter().skip(1).map(|s| s.start).collect())
+        .unwrap_or_default();
+    plot_drift(buf, &d, app.s.drift_fit(i), app.view, m, r, c, &edges);
+}
+
+/// The drift viewer's plot: levels, analysis probes, verification probes (priority in that order),
+/// the axis and the segment edges, in braille cells over `m`'s columns and `r`'s rows.
+#[allow(clippy::too_many_arguments)]
+fn plot_drift(
+    buf: &mut Buffer,
+    d: &Drift,
+    (lo, hi): (f64, f64),
+    view: (f64, f64),
+    m: &Map,
+    r: Rect,
+    c: Color,
+    edges: &[f64],
+) {
     let (h, w) = (r.height as usize, m.w as usize);
     // Braille cells: 2 × 4 dots each; colour per cell by priority.
     let mut bits = vec![0u8; w * h];
     let mut prio = vec![0u8; w * h];
     let mut color = vec![Color::Reset; w * h];
-    let span = app.view.1 - app.view.0;
+    let span = view.1 - view.0;
     let mut dot = |t: f64, v: f64, col: Color, p: u8| {
-        if t < app.view.0 || t > app.view.1 || span <= 0.0 {
+        if t < view.0 || t > view.1 || span <= 0.0 {
             return;
         }
-        let xd = (((t - app.view.0) / span) * (w * 2) as f64).floor() as isize;
+        let xd = (((t - view.0) / span) * (w * 2) as f64).floor() as isize;
         let yd = (((hi - v.clamp(lo, hi)) / (hi - lo)) * (h * 4) as f64).floor() as isize;
         if xd < 0 || yd < 0 || xd as usize >= w * 2 || yd as usize >= h * 4 {
             return;
@@ -771,22 +952,20 @@ fn drift(buf: &mut Buffer, app: &mut App, m: &Map, i: usize, r: Rect) {
         }
     }
     // Segment edges as dotted guides where nothing is drawn.
-    if let Some(an) = app.s.donors.get(i).and_then(|x| x.analysis.as_ref()) {
-        for sg in an.segments.iter().skip(1) {
-            if let Some(cc) = m.col(sg.start) {
-                let col = (cc - m.x0) as usize;
-                for row in 0..h {
-                    if bits[row * w + col] == 0 {
-                        put(buf, cc, r.y + row as u16, "┊", fg(theme::LINE));
-                    }
+    for &t in edges {
+        if let Some(cc) = m.col(t) {
+            let col = (cc - m.x0) as usize;
+            for row in 0..h {
+                if bits[row * w + col] == 0 {
+                    put(buf, cc, r.y + row as u16, "┊", fg(theme::LINE));
                 }
             }
         }
     }
     // Level labels above their line (or at the edge when off scale).
     for &(s0, s1, v) in &d.levels {
-        let a = m.col(s0.max(app.view.0)).unwrap_or(m.x0);
-        let b = m.col(s1.min(app.view.1)).unwrap_or(m.x0 + m.w - 1);
+        let a = m.col(s0.max(view.0)).unwrap_or(m.x0);
+        let b = m.col(s1.min(view.1)).unwrap_or(m.x0 + m.w - 1);
         if b <= a {
             continue;
         }
@@ -901,6 +1080,33 @@ fn popup(f: &mut Frame, app: &mut App) {
             let x = put(buf, b, by, " Keep it  Esc ", theme::chip());
             hits.push((Rect::new(b, by, x - b, 1), Hit::Popup(1)));
         }
+        Popup::Pair { row, sel } => {
+            let choices = app.pair_choices(*row);
+            let title = app.s.folders.rows.get(*row).map(|r| r.name()).unwrap_or_default();
+            let h = (choices.len() as u16 + 4).min(area.height.saturating_sub(4));
+            let r = centered(area, 80, h);
+            app.hits.push((area, Hit::Popup(usize::MAX)));
+            hits.push((r, Hit::Popup(INSIDE)));
+            let inner = frame(f, r, &format!("Donor files for {}", cut(&title, 50)), theme::ACCENT);
+            let buf = f.buffer_mut();
+            put(buf, inner.x, inner.y, "Enter chooses · Esc closes", fg(theme::FAINT));
+            let rows = inner.height.saturating_sub(2) as usize;
+            let top = sel.saturating_sub(rows.saturating_sub(1));
+            for (k, (i, _, label)) in choices.iter().enumerate().skip(top).take(rows) {
+                let y = inner.y + 2 + (k - top) as u16;
+                let st = if k == *sel { Style::new().fg(theme::TEXT).bg(theme::SELECT) } else { fg(theme::TEXT_2) };
+                let line = Rect::new(inner.x, y, inner.width, 1);
+                buf.set_style(line, st);
+                put(
+                    buf,
+                    inner.x + 1,
+                    y,
+                    &cut(label, inner.width as usize - 2),
+                    st.fg(if k == *sel { theme::TEXT } else { theme::donor(*i) }),
+                );
+                hits.push((line, Hit::Popup(k)));
+            }
+        }
         Popup::Lang { filter, sel, .. } => {
             let r = centered(area, 44, 22);
             app.hits.push((area, Hit::Popup(usize::MAX)));
@@ -976,6 +1182,7 @@ const HELP: &[(&str, &str)] = &[
     ("Enter", "open, edit, go to a spot to check"),
     ("Space", "tick, toggle, choose the default track"),
     ("Esc", "cancel the running job, close a popup, stop editing"),
+    ("F7", "single film, or a batch: folders paired and run as a queue"),
     ("F8  L", "log · q quit (cancels a running job first)"),
     ("", ""),
     ("Playhead and timeline", ""),

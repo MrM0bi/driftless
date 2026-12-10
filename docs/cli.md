@@ -76,9 +76,13 @@ Subtitles of a donor are retimed with the same map as its audio (speed and every
 
 ## batch
 
-Pairs every media file in `TARGET_DIR` with one file per `DONOR_DIR` (`D1`, `D2`, ... in order) by
-episode key (`S01E02`, `s1e2`, `1x02`) or, without one, by film title (file name without year,
-resolution, codec and language tags). Then per pair: skip if the target already has every language
+Pairs every media file in `TARGET_DIR` with one file per `DONOR_DIR` (`D1`, `D2`, ... in order).
+Episodes pair by season and episode (`S01E02`, `s1e2`, `S01.E02`, `1x02`), or by the episode number
+alone when one side names no season (`E02`, `EP02`, `Episode 2`, `Folge 2`). Films pair by title
+(file name without year, resolution, codec and language tags), else by the clearly most similar
+title (half the words shared, well ahead of the next file). A donor file matched to several targets
+stays with the strongest match. Earlier outputs (`Film.ger.mkv` next to `Film.mkv`) are not targets.
+Then per pair: skip if the target already has every language
 that would be added, or if the output exists (without `--force`); else analyze, mux and verify like
 `mux`. Track options apply to every pair; `-o` is replaced by `--out-dir` (default: next to each
 target). `--dry-run` only prints the pairing and what would be done. Ends with a summary table; exit
@@ -94,10 +98,20 @@ viewer in braille; after a mux the verification). Files come as arguments (targe
 folder browser (`a`), or pasted or dropped onto the terminal. Settings persist in the config folder
 (`driftless/tui.json`). No playback: listening happens in the GUI or a player.
 
+Batch mode (F7, or folders as arguments: `driftless tui SEASON/ SEASON-DE/`) is `batch` as a
+queue. Before any folder is chosen, the panel shows the folder layout it expects and can create it
+(`Targets/`, `Donors/` and `Output/` in a folder you choose; the output folder is then used). Then the target folder, donor folders (`a`, or
+paste/drop), the output folder, the options and the pairs are on the left; the right side shows the
+selected pair: its donor files and how they were matched, the result and, after a mux, a drift graph
+per donor (the analysis against the verification). Enter on a pair chooses its donor files by hand
+(or leaves the target out); F6 runs the queue, Esc cancels after removing the running pair's partial
+output.
+
 | Key | Action |
 |-----|--------|
 | F2 F3 F4 | steps (each once its inputs exist) |
-| F5 / F6 | analyze / mux + verify (asks before replacing a file) |
+| F5 / F6 | analyze / mux + verify (asks before replacing a file); in batch mode F6 runs the queue |
+| F7 | single film, or a batch: folders paired and run as a queue |
 | ↑ ↓, Tab, PgUp PgDn Home End | move between rows |
 | Enter / Space | open, edit, go to a spot / tick, toggle, cycle, choose the default track |
 | a, Del | add a file / remove the file under the cursor |

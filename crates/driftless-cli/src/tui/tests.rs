@@ -152,3 +152,51 @@ fn nudge_keys_act_on_what_the_strip_shows() {
     key(&mut a, KeyCode::Char('s'));
     assert!(a.nudge_segment);
 }
+
+#[test]
+fn batch_mode_pairs_and_pairs_by_hand() {
+    let root = std::env::temp_dir().join(format!("driftless-tui-folders-{}", std::process::id()));
+    let (t, d) = (root.join("t"), root.join("d"));
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    for f in [t.join("Show.S01E01.mkv"), t.join("Show.S01E02.mkv"), d.join("show s01e02 GER.mp4")] {
+        std::fs::write(f, b"").unwrap();
+    }
+    let mut a = app();
+    key(&mut a, KeyCode::F(7));
+    assert_eq!(a.s.mode, Mode::Batch);
+    a.add_folders(vec![t.clone(), d.clone()]);
+    let s = screen(&mut a);
+    assert!(s.contains("PAIRS · 1 · 1 UNPAIRED"), "{s}");
+    assert!(s.contains("unpaired") && s.contains("Show.S01E01.mkv"), "{s}");
+    assert!(s.contains("D1 show s01e02 GER.mp4  by episode"), "{s}");
+    assert!(s.contains("Run 1 pair"), "{s}");
+    // Enter on the unpaired row offers the donor folder's files; choosing one pairs it.
+    while a.current() != Some(Item::Pair(1)) {
+        key(&mut a, KeyCode::Down);
+        screen(&mut a);
+    }
+    key(&mut a, KeyCode::Enter);
+    let s = screen(&mut a);
+    assert!(s.contains("Donor files for Show.S01E01.mkv"), "{s}");
+    key(&mut a, KeyCode::Enter);
+    assert!(a.s.folders.rows[1].paired());
+    while a.current() != Some(Item::Folder(Some(0))) {
+        key(&mut a, KeyCode::Up);
+        screen(&mut a);
+    }
+    // Del on the donor folder card unpairs everything; F2 returns to the film steps.
+    key(&mut a, KeyCode::Delete);
+    assert!(a.s.folders.donors.is_empty());
+    key(&mut a, KeyCode::F(2));
+    assert_eq!(a.s.mode, Mode::Single);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn batch_mode_shows_the_folder_layout_first() {
+    let mut a = app();
+    key(&mut a, KeyCode::F(7));
+    let s = screen(&mut a);
+    assert!(s.contains("Targets/") && s.contains("Donors/") && s.contains("Create these folders"), "{s}");
+}

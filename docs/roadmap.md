@@ -14,7 +14,7 @@
 | 9 | `driftless TARGET DONOR...` muxes directly (no subcommand), clearer help with examples | done |
 | 10 | MCP server for AI agents (`driftless mcp`: find, probe, analyze, mux, verify, batch as jobs) | done |
 | 11 | GUI on Linux (portal file dialogs, show in folder, narrow-window layout); macOS later | done |
-| 12 | batch queue in the GUI and TUI (the CLI has `batch`) | planned |
+| 12 | batch mode in the GUI and TUI: folders run as a queue, fuzzy episode/title pairing, manual pairing, drift graphs (one runner with `driftless batch`) | done |
 | 13 | movie frames in the TUI on terminals with image support (kitty protocol, sixel) | planned |
 
 ## Merged from the surveyed tools

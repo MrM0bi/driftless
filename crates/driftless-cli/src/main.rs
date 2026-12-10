@@ -669,31 +669,6 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
     }
 }
 
-/// Languages the automatic or chosen audio picks would add, per donor.
-fn added_languages(t: &MediaInfo, donors: &[MediaInfo], track: &TrackOpts) -> Vec<Option<String>> {
-    let mut v = Vec::new();
-    for (i, d) in donors.iter().enumerate() {
-        let chosen: Vec<usize> = track
-            .add
-            .iter()
-            .filter(|x| x.source == Source::Donor(i) && x.kind == Kind::Audio)
-            .map(|x| x.order)
-            .collect();
-        let picks = if chosen.is_empty() {
-            analyze::pick_dub_track(t, d, None).map(|x| vec![x]).unwrap_or_default()
-        } else {
-            chosen
-        };
-        v.extend(picks.iter().map(|&k| {
-            d.audio
-                .get(k)
-                .and_then(|a| a.language.clone())
-                .or_else(|| driftless_core::lang::guess_from_filename(&d.path).map(|l| l.bib.to_string()))
-        }));
-    }
-    v
-}
-
 #[allow(clippy::too_many_arguments)]
 fn batch(
     tools: &Tools,
@@ -706,92 +681,54 @@ fn batch(
     out: &OutputOpts,
     term: &dyn Out,
 ) -> Result<i32> {
-    use driftless_core::batch;
+    use driftless_core::batch::{self, Outcome, RunOptions};
     if track.output.is_some() {
         bail!("batch writes one file per pair; use --out-dir instead of --output");
     }
-    let t_files = batch::media_files(targets)?;
+    let (t_files, _) = batch::without_outputs(&batch::media_files(targets)?);
     let d_files: Vec<Vec<PathBuf>> =
         donor_dirs.iter().map(|d| batch::media_files(d)).collect::<std::io::Result<_>>()?;
     let (pairs, unpaired) = batch::pair(&t_files, &d_files);
-    let mut rows: Vec<(String, String, String)> = Vec::new();
-    for u in &unpaired {
-        rows.push((report::name(&u.target), "unpaired".into(), u.reason.clone()));
-    }
-    let mut code = 0;
+    let opts = RunOptions {
+        // The dub track per donor comes from the plan options (`--add`).
+        analyze: analyze_opts(an, track, usize::MAX),
+        plan: plan_opts(donor_dirs.len(), an, track, tools)?,
+        mux: MuxOptions {
+            threshold_ms: out.threshold_ms,
+            keep_failed: out.keep_failed,
+            force: out.force,
+            integrity: out.integrity,
+            cache_dir: if an.no_cache { None } else { decode::default_cache_dir() },
+        },
+        out_dir: out_dir.map(PathBuf::from),
+        dry_run,
+    };
+    let mut rows: Vec<(String, Outcome)> =
+        unpaired.iter().map(|u| (report::name(&u.target), Outcome::unpaired(u))).collect();
     for (n, p) in pairs.iter().enumerate() {
         let name = report::name(&p.target);
         term.stage(&format!("[{}/{}] {name}", n + 1, pairs.len()));
         term.done();
-        let res = (|| -> Result<(String, String)> {
-            let t = probe(tools, &p.target)?;
-            let ds: Vec<MediaInfo> = p.donors.iter().map(|d| probe(tools, d)).collect::<Result<_>>()?;
-            let langs = added_languages(&t, &ds, track);
-            let have: Vec<&str> = t.audio.iter().filter_map(|a| a.language.as_deref()).collect();
-            if !langs.is_empty() && langs.iter().all(|l| l.as_deref().is_some_and(|l| have.contains(&l))) {
-                let l: Vec<&str> = langs.iter().flatten().map(|s| s.as_str()).collect();
-                return Ok(("skip".into(), format!("target already has {}", l.join(", "))));
-            }
-            let mut popts = plan_opts(p.donors.len(), an, track, tools)?;
-            let lang_tags: Vec<&str> = langs.iter().flatten().map(|s| s.as_str()).collect();
-            let default_out = driftless_core::mux::default_output(&p.target, &lang_tags);
-            let output = match out_dir {
-                Some(d) => d.join(default_out.file_name().unwrap_or_default()),
-                None => default_out,
-            };
-            if output.exists() && !out.force {
-                return Ok(("skip".into(), format!("{} exists", report::name(&output))));
-            }
-            let donors_str: Vec<String> = p.donors.iter().map(|d| report::name(d)).collect();
-            if dry_run {
-                return Ok(("would mux".into(), format!("+ {} -> {}", donors_str.join(" + "), output.display())));
-            }
-            popts.output = Some(output);
-            let (t, donors) = analyze_all(tools, &p.target, &p.donors, an, track, term)?;
-            let plan = build_plan(&t, &donors, popts)?;
-            let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
-            let mux_opts = MuxOptions {
-                threshold_ms: out.threshold_ms,
-                keep_failed: out.keep_failed,
-                force: out.force,
-                integrity: out.integrity,
-                cache_dir: if an.no_cache { None } else { decode::default_cache_dir() },
-            };
-            let r = pipeline::mux_and_verify(tools, &plan, &t, &probes, &mux_opts, term.progress())?;
-            term.done();
-            let detail = r
-                .verification
-                .tracks
-                .iter()
-                .map(|x| format!("{} median {:.1} ms", x.label, x.stats.median_abs_ms))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Ok((if r.pass { "PASS".into() } else { "FAIL".into() }, detail))
-        })();
-        let (status, detail) = match res {
-            Ok(x) => x,
+        let o = match batch::run_pair(tools, p, &opts, term.progress()) {
+            Ok(o) => o,
             Err(e) if term.cancelled() => return Err(e),
-            Err(e) => ("error".into(), format!("{e:#}")),
+            Err(e) => Outcome::new(batch::Status::Error, format!("{e:#}")),
         };
         term.done();
-        match status.as_str() {
-            "FAIL" => code = code.max(2),
-            "error" => code = code.max(1),
-            _ => {}
-        }
-        term.line(&format!("{status:<9} {name}  {detail}"));
-        rows.push((name, status, detail));
+        term.line(&format!("{:<9} {name}  {}", o.status.word(), o.detail));
+        rows.push((name, o));
     }
     term.line("");
     term.line(&format!("{} pair(s), {} unpaired", pairs.len(), unpaired.len()));
-    for (name, status, detail) in &rows {
-        term.line(&format!("  {status:<9} {name}  {detail}"));
+    for (name, o) in &rows {
+        term.line(&format!("  {:<9} {name}  {}", o.status.word(), o.detail));
     }
     if let Some(path) = &out.report {
-        let body: Vec<_> = rows.iter().map(|(n, s, d)| json!({ "file": n, "status": s, "detail": d })).collect();
+        let body: Vec<_> =
+            rows.iter().map(|(n, o)| json!({ "file": n, "status": o.status.word(), "detail": o.detail })).collect();
         std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
     }
-    Ok(code)
+    Ok(batch::exit_code(rows.iter().map(|r| r.1.status)))
 }
 
 #[cfg(test)]

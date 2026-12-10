@@ -120,6 +120,12 @@ Results (2026-12-09, Windows 11):
   interleaving 0.29 s.
 - **The Wild Robot, GUI** (smoke with `_OUT`): analysis, mux and verification in the GUI: **PASS**,
   99 % within 40 ms, median 0.2 ms, p95 0.4 ms (same as the Linux CLI); verify points plotted live.
+- **Batch mode, GUI (2026-12-10)**: smoke with `_BATCH=1` on hardlinked folders (targets:
+  Southpaw_EN.mp4, The Wild Robot 2160p, TESTING.mkv and two earlier `.ger.mkv` outputs; donors:
+  both DE files; output folder holding an empty `The Wild Robot_(2024)_WEBDL-2160p.ger.mkv`): the
+  earlier outputs left out, two pairs by title and TESTING.mkv unpaired; Southpaw **PASS**, median
+  0.3 ms (as a single mux), its drift graph showing the edit steps flattened to 0; The Wild Robot
+  skipped, output exists.
 
 ## Several donors, subtitles, muxers, picture-placed cuts (phase 5)
 

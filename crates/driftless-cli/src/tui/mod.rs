@@ -13,7 +13,7 @@ use anyhow::Result;
 use driftless_core::Tools;
 use driftless_core::lang;
 use driftless_core::plan::Kind;
-use driftless_core::session::{self, DefaultPick, Session, Settings, Step, Update};
+use driftless_core::session::{self, DefaultPick, Mode, Session, Settings, Step, Update};
 use panel::{Act, Item, Row};
 use picker::{Picker, Purpose};
 use ratatui::crossterm::event::{
@@ -64,6 +64,11 @@ pub enum Popup {
     Confirm,
     Help,
     Log,
+    /// The files a batch row can take, per donor folder (and leaving it out).
+    Pair {
+        row: usize,
+        sel: usize,
+    },
     /// Language list with a filter: (target of the name, filter, selection).
     Lang {
         donor: Option<usize>,
@@ -129,7 +134,13 @@ pub struct App {
 pub fn run(files: Vec<PathBuf>) -> Result<()> {
     let tools = Tools::locate().map_err(|e| format!("{e:#}"));
     let mut app = App::new(tools, load_settings());
-    app.s.add_files(files);
+    // Folders as arguments: folders mode (target folder, then donor folders).
+    if !files.is_empty() && files.iter().all(|f| f.is_dir()) {
+        app.s.mode = Mode::Batch;
+        app.add_folders(files);
+    } else {
+        app.s.add_files(files);
+    }
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
@@ -381,6 +392,7 @@ impl App {
     fn open_picker(&mut self, purpose: Purpose) {
         let start = match purpose {
             Purpose::OutputFolder => self.s.plan_ok().and_then(|p| p.output.parent().map(|d| d.to_path_buf())),
+            Purpose::BatchOutFolder => self.s.folders.out_dir.clone().or(self.s.settings.last_dir.clone()),
             _ => self.s.settings.last_dir.clone(),
         }
         .filter(|d| d.is_dir())
@@ -389,7 +401,99 @@ impl App {
         self.popup = Some(Popup::Picker(Picker::new(purpose, start)));
     }
 
+    /// One film or whole folders; the mode stays while a job runs.
+    fn set_mode(&mut self, mode: Mode) {
+        if self.s.mode == mode {
+            return;
+        }
+        if self.s.busy() {
+            return self.toast("busy: Esc cancels the running job");
+        }
+        self.s.mode = mode;
+        self.cursor = 0;
+        self.cursor_item = None;
+        self.scroll = 0;
+        self.edit = None;
+    }
+
+    fn add_folder(&mut self) {
+        if !self.s.busy() {
+            self.open_picker(if self.s.folders.targets.is_none() {
+                Purpose::TargetFolder
+            } else {
+                Purpose::DonorFolder
+            })
+        }
+    }
+
+    /// Pasted or dropped in folders mode: the first folder becomes the target folder when none is
+    /// set, the rest donor folders (a file stands for its folder).
+    fn add_folders(&mut self, paths: Vec<PathBuf>) {
+        if self.s.busy() {
+            return self.toast("busy: folders can be added when the queue is done");
+        }
+        for p in paths {
+            if !p.exists() {
+                self.toast(format!("not found: {}", p.display()));
+                continue;
+            }
+            let dir = if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or(p) };
+            if self.s.folders.targets.is_none() {
+                self.s.set_batch_targets(dir);
+            } else {
+                self.s.add_batch_donors(dir);
+            }
+        }
+    }
+
+    /// The pair the right side shows: the cursor's, else the running one, else the first.
+    pub fn selected_pair(&self) -> Option<usize> {
+        let rows = &self.s.folders.rows;
+        if let Some(Item::Pair(k)) = self.current() {
+            return Some(k).filter(|&k| k < rows.len());
+        }
+        self.s.folders.running().or(if rows.is_empty() { None } else { Some(0) })
+    }
+
+    /// The choices of a batch row's popup: (donor folder, file or none, label).
+    pub fn pair_choices(&self, row: usize) -> Vec<(usize, Option<PathBuf>, String)> {
+        let f = &self.s.folders;
+        let Some(r) = f.rows.get(row) else { return vec![] };
+        let mut v = vec![];
+        for (i, slot) in r.donors.iter().enumerate() {
+            let current = slot.as_ref().ok().map(|x| &x.0);
+            for file in f.donor_files.get(i).into_iter().flatten() {
+                let mark = if current == Some(file) { "●" } else { " " };
+                v.push((i, Some(file.clone()), format!("{mark} D{}  {}", i + 1, driftless_core::report::name(file))));
+            }
+            let mark = if current.is_none() { "●" } else { " " };
+            v.push((i, None, format!("{mark} D{}  leave this target out", i + 1)));
+        }
+        v
+    }
+
+    fn choose_pair(&mut self, row: usize, n: usize) {
+        if let Some((i, file, _)) = self.pair_choices(row).into_iter().nth(n) {
+            self.s.set_row_donor(row, i, file);
+        }
+    }
+
+    fn run_batch(&mut self) {
+        if self.s.can_run_batch() {
+            self.s.start_batch();
+        } else if self.s.busy() {
+            self.toast("busy");
+        } else if self.s.folders.donors.is_empty() {
+            self.toast("needs a target folder and a donor folder");
+        } else {
+            self.toast("no pair waits: Pair again reads the folders anew");
+        }
+    }
+
     fn ask_mux(&mut self) {
+        if self.s.mode == Mode::Batch {
+            return self.run_batch();
+        }
         if self.s.busy() {
             return;
         }
@@ -497,6 +601,16 @@ impl App {
                 }
             }
             Item::Act(a) => self.act(a),
+            Item::Folder(_) => self.toast("Del removes this folder"),
+            Item::AddFolder => self.add_folder(),
+            Item::OutDir if !busy => self.open_picker(Purpose::BatchOutFolder),
+            Item::Pair(k) if !busy => {
+                if self.s.folders.rows.get(k).is_some_and(|r| !r.donors.is_empty()) {
+                    self.popup = Some(Popup::Pair { row: k, sel: 0 });
+                } else {
+                    self.toast("add a donor folder first");
+                }
+            }
             Item::Nudge(i, seg) if !busy => {
                 let v = self.s.donors.get(i).map(|d| d.nudge_of(seg)).unwrap_or(0.0);
                 self.edit = Some(Edit { target: EditTarget::Nudge(i, seg), buf: format!("{v:.0}") });
@@ -565,9 +679,17 @@ impl App {
             Item::DropChapters => self.s.drop_chapters = !self.s.drop_chapters,
             Item::DropAttachments => self.s.drop_attachments = !self.s.drop_attachments,
             Item::Codec => {
-                // Next choice the plan accepts (copy only works when nothing is re-rendered).
+                // Next choice the plan accepts (copy only works when nothing is re-rendered; the
+                // batch leaves it out).
                 let n = session::CODECS.len();
-                let ok = |k: usize| self.s.codec_choices.get(k).is_none_or(|c| c.possible);
+                let folders = self.s.mode == Mode::Batch;
+                let ok = |k: usize| {
+                    if folders {
+                        session::CODECS[k] != "copy"
+                    } else {
+                        self.s.codec_choices.get(k).is_none_or(|c| c.possible)
+                    }
+                };
                 let cur = self.s.settings.codec;
                 self.s.settings.codec = (1..=n).map(|d| (cur + d) % n).find(|&k| ok(k)).unwrap_or(0);
             }
@@ -599,7 +721,15 @@ impl App {
     /// Items whose Space does what Enter does.
     fn activate_plain(&mut self, it: Item) {
         match it {
-            Item::Segments(_) | Item::Check(_) | Item::Act(_) | Item::AddFile | Item::File(_) => self.activate(it),
+            Item::Segments(_)
+            | Item::Check(_)
+            | Item::Act(_)
+            | Item::AddFile
+            | Item::File(_)
+            | Item::AddFolder
+            | Item::Folder(_)
+            | Item::Pair(_)
+            | Item::OutDir => self.activate(it),
             _ => {}
         }
     }
@@ -629,6 +759,16 @@ impl App {
                 self.go(Step::Sources);
             }
             Act::ChooseFolder => self.open_picker(Purpose::OutputFolder),
+            Act::RunBatch => self.run_batch(),
+            Act::CreateLayout => {
+                if !self.s.busy() {
+                    self.open_picker(Purpose::LayoutParent)
+                }
+            }
+            Act::PairAgain => {
+                self.s.pair_folders();
+                self.toast("folders read again");
+            }
         }
     }
 
@@ -701,8 +841,11 @@ impl App {
             return;
         }
         if self.popup.is_none() {
-            // Dropped or pasted files.
-            self.add_paths(parse_paths(s));
+            // Dropped or pasted files (folders in folders mode).
+            match self.s.mode {
+                Mode::Single => self.add_paths(parse_paths(s)),
+                Mode::Batch => self.add_folders(parse_paths(s)),
+            }
         }
     }
 
@@ -722,9 +865,12 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
             KeyCode::F(1) | KeyCode::Char('?') => self.popup = Some(Popup::Help),
+            KeyCode::F(2) | KeyCode::F(3) | KeyCode::F(4) if self.s.mode == Mode::Batch => self.set_mode(Mode::Single),
             KeyCode::F(2) => self.go(Step::Sources),
             KeyCode::F(3) => self.go(Step::Analysis),
             KeyCode::F(4) => self.go(Step::Output),
+            KeyCode::F(7) => self.set_mode(if self.s.mode == Mode::Single { Mode::Batch } else { Mode::Single }),
+            KeyCode::F(5) if self.s.mode == Mode::Batch => self.toast("F6 runs the queue"),
             KeyCode::F(5) => self.start_analysis(),
             KeyCode::F(6) => self.ask_mux(),
             KeyCode::F(8) | KeyCode::Char('L') => self.popup = Some(Popup::Log),
@@ -751,6 +897,9 @@ impl App {
                 }
             }
             KeyCode::Delete | KeyCode::Backspace => match item {
+                Some(Item::Folder(None)) if !self.s.busy() => self.s.remove_batch_targets(),
+                Some(Item::Folder(Some(i))) if !self.s.busy() => self.s.remove_batch_donors(i),
+                Some(Item::OutDir) if !self.s.busy() => self.s.folders.out_dir = None,
                 Some(Item::File(None)) if !self.s.busy() => {
                     self.s.remove_target();
                     self.levels = Levels::default();
@@ -758,6 +907,7 @@ impl App {
                 Some(Item::File(Some(i))) if !self.s.busy() => self.s.remove_donor(i),
                 _ => {}
             },
+            KeyCode::Char('a') if self.s.mode == Mode::Batch => self.add_folder(),
             KeyCode::Char('a') => {
                 if !self.s.busy() {
                     self.open_picker(if self.s.target.is_none() { Purpose::Target } else { Purpose::Donor })
@@ -910,6 +1060,17 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.s.start_mux(true),
                 _ => self.toast("nothing written"),
             },
+            Popup::Pair { row, mut sel } => {
+                let n = self.pair_choices(row).len();
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.choose_pair(row, sel),
+                    KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => sel = sel.saturating_sub(1),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Pair { row, sel });
+            }
             Popup::Lang { donor, kind, track, mut filter, mut sel } => {
                 let n = Self::lang_matches(&filter).len();
                 match k.code {
@@ -953,6 +1114,13 @@ impl App {
                 self.go(Step::Sources);
             }
             Purpose::Donor => self.add_paths(vec![path]),
+            Purpose::TargetFolder => self.s.set_batch_targets(path),
+            Purpose::DonorFolder => self.s.add_batch_donors(path),
+            Purpose::BatchOutFolder => self.s.folders.out_dir = Some(path),
+            Purpose::LayoutParent => match self.s.create_batch_layout(&path) {
+                Ok(()) => self.toast(format!("created Targets, Donors and Output in {}", path.display())),
+                Err(e) => self.toast(e),
+            },
             Purpose::OutputFolder => {
                 // A folder was chosen: keep the planned file name.
                 let file = self
@@ -1002,7 +1170,10 @@ impl App {
                     Some(Hit::Popup(n)) => self.popup_click(n),
                     _ => {
                         // A click outside a popup closes it (except while confirming).
-                        if matches!(self.popup, Some(Popup::Help | Popup::Log | Popup::Lang { .. })) {
+                        if matches!(
+                            self.popup,
+                            Some(Popup::Help | Popup::Log | Popup::Lang { .. } | Popup::Pair { .. })
+                        ) {
                             self.popup = None;
                         }
                     }
@@ -1037,10 +1208,12 @@ impl App {
                 } else if let Some(Popup::Picker(p)) = &mut self.popup {
                     p.scroll(if up { -3 } else { 3 });
                 } else if self.popup.is_some() {
-                } else if contains(self.plot, col, row) || matches!(self.hit_at(col, row), Some(Hit::Timeline)) {
+                } else if self.s.mode == Mode::Single && contains(self.plot, col, row)
+                    || matches!(self.hit_at(col, row), Some(Hit::Timeline))
+                {
                     let t = self.time_at(col);
                     self.zoom(if up { 0.8 } else { 1.25 }, t);
-                } else if col < self.plot.x.saturating_sub(17) {
+                } else if col < self.plot.x.saturating_sub(17) || self.s.mode == Mode::Batch {
                     // The panel scrolls.
                     self.follow = false;
                     self.scroll = if up { self.scroll.saturating_sub(3) } else { self.scroll + 3 };
@@ -1063,6 +1236,7 @@ impl App {
             return;
         }
         match self.popup.take() {
+            Some(Popup::Pair { row, .. }) => self.choose_pair(row, n),
             Some(Popup::Lang { donor, kind, track, filter, .. }) => {
                 if let Some((code, _)) = Self::lang_matches(&filter).get(n) {
                     self.names_mut(donor, kind, track).language = Some(code.to_string());

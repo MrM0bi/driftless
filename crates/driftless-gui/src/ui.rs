@@ -1,12 +1,12 @@
 //! Layout: header with the steps, the step panel on the left, player and timeline on the right,
 //! an optional log at the bottom.
 
-use crate::app::{App, LogKind, Phase, Step};
+use crate::app::{App, LogKind, Mode, Phase, Step};
 use crate::player::CompareMode;
 use crate::theme::{self, icon};
 use driftless_core::Codec;
 use driftless_core::report::hms;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 pub fn codec_word(c: Codec) -> &'static str {
     match c {
@@ -48,9 +48,19 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             let w = ui.available_width();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_max_width(w);
-                crate::steps::show(ui, app)
+                match app.mode {
+                    Mode::Single => crate::steps::show(ui, app),
+                    Mode::Batch => crate::batch::panel(ui, app),
+                }
             });
         });
+    if app.mode == Mode::Batch {
+        // Where single mode has the player and the timeline: the queue.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(18, 14)))
+            .show(ctx, |ui| crate::batch::main(ui, app));
+        return;
+    }
     let timeline_h = crate::timeline::height(app.active_donors().len());
     egui::TopBottomPanel::bottom("timeline-v2")
         .default_height(timeline_h.max(screen.height() * 0.3))
@@ -76,7 +86,14 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
 fn header(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal_centered(|ui| {
         ui.label(RichText::new("driftless").strong().size(15.0));
-        ui.add_space(22.0);
+        ui.add_space(16.0);
+        mode_switch(ui, app);
+        ui.add_space(16.0);
+        if app.mode == Mode::Batch {
+            status(ui, app);
+            log_toggle(ui, app);
+            return;
+        }
         let reach = [true, app.analyzed() && app.plan.is_some(), app.plan_ok().is_some()];
         for (k, (step, name)) in
             [(Step::Sources, "Sources"), (Step::Analysis, "Analysis"), (Step::Output, "Output and verify")]
@@ -93,15 +110,20 @@ fn header(ui: &mut egui::Ui, app: &mut App) {
             let text = RichText::new(name).color(if current { theme::TEXT } else { theme::MUTED });
             let resp = ui
                 .add_enabled_ui(enabled || current, |ui| {
+                    // The same padding before the badge and after the label, for every step.
+                    const PAD: f32 = 10.0;
+                    let font = FontId::proportional(13.5);
+                    let text_w =
+                        ui.painter().layout_no_wrap(text.text().to_string(), font.clone(), theme::TEXT).size().x;
                     let (rect, resp) =
-                        ui.allocate_exact_size(vec2(32.0 + text.text().len() as f32 * 7.6, 34.0), Sense::click());
+                        ui.allocate_exact_size(vec2(PAD + 22.0 + 8.0 + text_w + PAD, 34.0), Sense::click());
                     let p = ui.painter();
                     if current {
                         p.rect_filled(rect, theme::RADIUS, theme::RAISED);
                     } else if resp.hovered() && enabled {
                         p.rect_filled(rect, theme::RADIUS, Color32::from_rgb(28, 31, 37));
                     }
-                    let c = pos2(rect.left() + 18.0, rect.center().y);
+                    let c = pos2(rect.left() + PAD + 11.0, rect.center().y);
                     if done {
                         p.circle_filled(c, 11.0, Color32::from_rgb(29, 42, 34));
                         icon::check(p, c, 14.0, Color32::from_rgb(143, 220, 171));
@@ -119,10 +141,10 @@ fn header(ui: &mut egui::Ui, app: &mut App) {
                         p.text(c, Align2::CENTER_CENTER, (k + 1).to_string(), FontId::proportional(12.0), theme::MUTED);
                     }
                     p.text(
-                        pos2(rect.left() + 36.0, rect.center().y),
+                        pos2(rect.left() + PAD + 22.0 + 8.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         text.text(),
-                        FontId::proportional(13.5),
+                        font,
                         if current { theme::TEXT } else { theme::MUTED },
                     );
                     resp
@@ -134,13 +156,60 @@ fn header(ui: &mut egui::Ui, app: &mut App) {
         }
         ui.add_space(24.0);
         status(ui, app);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let log_label = if app.show_log { "Hide log" } else { "Log" };
-            if ui.add(egui::Button::new(log_label).frame(false)).clicked() {
-                app.show_log = !app.show_log;
-            }
-        });
+        log_toggle(ui, app);
     });
+}
+
+fn log_toggle(ui: &mut egui::Ui, app: &mut App) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let log_label = if app.show_log { "Hide log" } else { "Log" };
+        if ui.add(egui::Button::new(log_label).frame(false)).clicked() {
+            app.show_log = !app.show_log;
+        }
+    });
+}
+
+/// Single film (the three steps) or batch (folders run as a queue): a compact segmented control,
+/// the chosen side raised; locked while a job runs.
+fn mode_switch(ui: &mut egui::Ui, app: &mut App) {
+    let busy = app.busy();
+    let items = [
+        (Mode::Single, "Single", "One film: target, donors, analysis, output"),
+        (Mode::Batch, "Batch", "Whole folders paired by episode or title and run as a queue"),
+    ];
+    let font = FontId::proportional(13.0);
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(_, n, _)| ui.painter().layout_no_wrap(n.to_string(), font.clone(), theme::TEXT).size().x + 24.0)
+        .collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 4.0, 28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, theme::RADIUS, theme::BG, Stroke::new(1.0_f32, theme::LINE), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 2.0;
+    for ((mode, name, tip), w) in items.into_iter().zip(widths) {
+        let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 4.0));
+        x += w;
+        let on = app.mode == mode;
+        let id = ui.id().with(("mode", name));
+        let resp = ui.interact(seg, id, if busy && !on { Sense::hover() } else { Sense::click() }).on_hover_text(tip);
+        let p = ui.painter();
+        if on {
+            p.rect_filled(seg, theme::RADIUS - 2, theme::RAISED);
+        } else if resp.hovered() && !busy {
+            p.rect_filled(seg, theme::RADIUS - 2, theme::PANEL);
+        }
+        let c = if on {
+            theme::TEXT
+        } else if busy {
+            theme::FAINT
+        } else {
+            theme::MUTED
+        };
+        p.text(seg.center(), Align2::CENTER_CENTER, name, font.clone(), c);
+        if resp.clicked() {
+            app.mode = mode;
+        }
+    }
 }
 
 fn mmss(d: std::time::Duration) -> String {
@@ -156,7 +225,11 @@ fn mmss(d: std::time::Duration) -> String {
 /// summary of where things stand.
 fn status(ui: &mut egui::Ui, app: &App) {
     if app.busy() {
-        let what = if app.phase == Phase::Analyzing { "Analyzing" } else { "Muxing and verifying" };
+        let what = match app.phase {
+            Phase::Analyzing => "Analyzing",
+            Phase::Batch => "Running the queue",
+            _ => "Muxing and verifying",
+        };
         let elapsed = app.job_start.map(|t| mmss(t.elapsed())).unwrap_or_default();
         ui.label(RichText::new(what).color(theme::TEXT));
         ui.add(
@@ -171,7 +244,13 @@ fn status(ui: &mut egui::Ui, app: &App) {
         return;
     }
     let mut parts: Vec<(String, Color32)> = Vec::new();
-    if let Some(r) = &app.result {
+    if app.mode == Mode::Batch {
+        let (waiting, done) = app.folders.counts();
+        if waiting + done > 0 {
+            let n = waiting + done;
+            parts.push((format!("{n} pair{} · {done} done", if n == 1 { "" } else { "s" }), theme::MUTED));
+        }
+    } else if let Some(r) = &app.result {
         let medians: Vec<String> =
             r.verification.tracks.iter().map(|t| format!("{:.1} ms", t.stats.median_abs_ms)).collect();
         let (word, c) = if r.pass { ("PASS", theme::GOOD) } else { ("FAIL", theme::BAD) };

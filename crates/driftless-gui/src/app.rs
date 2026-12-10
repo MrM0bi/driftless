@@ -5,7 +5,7 @@ use crate::lanes::Lanes;
 use crate::player::{self, Listen, Player};
 use driftless_core::Tools;
 use driftless_core::probe::MediaInfo;
-pub use driftless_core::session::{DefaultPick, LogKind, MUXERS, Phase, Session, Settings, Step, Update};
+pub use driftless_core::session::{DefaultPick, LogKind, MUXERS, Mode, Phase, Session, Settings, Step, Update};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,7 +76,12 @@ impl App {
             smoke: crate::smoke::Smoke::from_env(),
             close_when_idle: false,
         };
-        app.add_files(files);
+        if app.smoke.folders {
+            app.s.mode = Mode::Batch;
+            app.add_folders(files);
+        } else {
+            app.add_files(files);
+        }
         app
     }
 
@@ -88,6 +93,19 @@ impl App {
                 self.set_target(f);
             } else {
                 self.add_donor(f);
+            }
+        }
+    }
+
+    /// Dropped in folders mode: the first folder becomes the target folder when none is set, the
+    /// rest donor folders (a dropped file stands for its folder).
+    pub fn add_folders(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            let dir = if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or(p) };
+            if self.s.folders.targets.is_none() {
+                self.s.set_batch_targets(dir);
+            } else {
+                self.s.add_batch_donors(dir);
             }
         }
     }
@@ -314,7 +332,7 @@ impl App {
                         self.lanes.load_donor_levels(&tools, jobs);
                     }
                 }
-                Update::Muxed => {}
+                Update::Muxed | Update::BatchDone => {}
                 Update::Failed { cancelled } => self.show_log |= !cancelled,
             }
         }
@@ -332,7 +350,10 @@ impl eframe::App for App {
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() && !self.busy() {
-            self.add_files(dropped);
+            match self.mode {
+                Mode::Single => self.add_files(dropped),
+                Mode::Batch => self.add_folders(dropped),
+            }
         }
         self.lanes.poll(ctx);
         self.sync_compare();

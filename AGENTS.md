@@ -33,7 +33,8 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
   `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
   interface; tests assert on it). `Plan::build`, `pipeline::mux_and_verify` and the text summaries
   (`report`) are shared by all front ends, so cleanup rules and wording live in one place; the GUI
-  and the TUI share their model too (`session`: files, ticks, jobs, spots to check, drift data).
+  and the TUI share their model too (`session`: files, ticks, jobs, spots to check, drift data, the
+  folder queue); `batch::run_pair` runs one pair for the CLI's `batch` and both queues.
 - Model: `target_time = donor_time / speed + offset(segment)`. Speeds are exact rationals when they
   match a known film/video conversion.
 

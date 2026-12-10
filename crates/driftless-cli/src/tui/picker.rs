@@ -9,6 +9,12 @@ pub enum Purpose {
     Target,
     Donor,
     OutputFolder,
+    /// Folders mode: the target folder, a donor folder, the output folder.
+    TargetFolder,
+    DonorFolder,
+    BatchOutFolder,
+    /// Where `Targets` and `Donors` are created.
+    LayoutParent,
 }
 
 pub struct Entry {
@@ -48,12 +54,22 @@ impl Picker {
         match self.purpose {
             Purpose::Target => "Choose the target (the release whose picture you keep)",
             Purpose::Donor => "Choose a donor (a release with the dub or subtitles)",
-            Purpose::OutputFolder => "Choose the output folder",
+            Purpose::OutputFolder | Purpose::BatchOutFolder => "Choose the output folder",
+            Purpose::TargetFolder => "Choose the target folder (the releases whose picture you keep)",
+            Purpose::DonorFolder => "Choose a donor folder (the releases with the dub)",
+            Purpose::LayoutParent => "Choose where to create Targets, Donors and Output",
         }
     }
 
     fn folders_only(&self) -> bool {
-        self.purpose == Purpose::OutputFolder
+        matches!(
+            self.purpose,
+            Purpose::OutputFolder
+                | Purpose::TargetFolder
+                | Purpose::DonorFolder
+                | Purpose::BatchOutFolder
+                | Purpose::LayoutParent
+        )
     }
 
     fn load(&mut self) {

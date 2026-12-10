@@ -4,6 +4,7 @@
 //! so both offer the same choices with the same rules and wording.
 
 use crate::analyze::{self, Analysis, AnalyzeOptions, GapKind, Probe};
+use crate::batch::{self, Match, Outcome, Pair, RunOptions, Status};
 use crate::pipeline::{self, MuxOptions, MuxResult};
 use crate::plan::{DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source as Src, TrackId, TrackNames};
 use crate::probe::MediaInfo;
@@ -75,6 +76,137 @@ pub enum Phase {
     Idle,
     Analyzing,
     Muxing,
+    /// The folder batch runs its pairs one after another.
+    Batch,
+}
+
+/// One film at a time (the three steps), or whole folders paired and run as a queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    Batch,
+}
+
+/// Where a queued target stands.
+#[derive(Clone, Debug)]
+pub enum RowState {
+    Waiting,
+    Running,
+    Done(Outcome),
+}
+
+impl RowState {
+    pub fn waiting(&self) -> bool {
+        matches!(self, RowState::Waiting)
+    }
+    pub fn running(&self) -> bool {
+        matches!(self, RowState::Running)
+    }
+    pub fn outcome(&self) -> Option<&Outcome> {
+        match self {
+            RowState::Done(o) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+/// A target of the batch: per donor folder the chosen file and how it was found (or why none).
+#[derive(Clone, Debug)]
+pub struct BatchRow {
+    pub target: PathBuf,
+    pub donors: Vec<Result<(PathBuf, Match), String>>,
+    pub state: RowState,
+}
+
+impl BatchRow {
+    pub fn name(&self) -> String {
+        report::name(&self.target)
+    }
+
+    /// Every donor folder has a file for it.
+    pub fn paired(&self) -> bool {
+        !self.donors.is_empty() && self.donors.iter().all(|d| d.is_ok())
+    }
+
+    /// Why it is not paired: the first donor folder without a file.
+    pub fn reason(&self) -> Option<String> {
+        if self.donors.is_empty() {
+            return Some("add a donor folder".into());
+        }
+        self.donors.iter().enumerate().find_map(|(i, d)| d.as_ref().err().map(|e| format!("D{}: {e}", i + 1)))
+    }
+
+    /// The weakest match among the donors (`Similar` asks for a look).
+    pub fn weakest(&self) -> Option<Match> {
+        self.donors.iter().filter_map(|d| d.as_ref().ok().map(|x| x.1)).max()
+    }
+}
+
+/// The batch: folders chosen, and the queue paired from them (pairs first, in name order, then the
+/// unpaired targets with the reason).
+#[derive(Clone, Debug, Default)]
+pub struct Folders {
+    pub targets: Option<PathBuf>,
+    pub donors: Vec<PathBuf>,
+    /// `None`: each output next to its target.
+    pub out_dir: Option<PathBuf>,
+    pub rows: Vec<BatchRow>,
+    /// Media files per donor folder, as last read (the choices for manual pairing).
+    pub donor_files: Vec<Vec<PathBuf>>,
+    /// Media files per folder (the target folder first), as last read.
+    pub files: Vec<usize>,
+    /// Earlier outputs in the target folder, left out of the targets.
+    pub outputs_left_out: usize,
+    /// A folder could not be read.
+    pub error: Option<String>,
+}
+
+impl Folders {
+    /// (waiting, done) among the paired rows.
+    pub fn counts(&self) -> (usize, usize) {
+        let paired = self.rows.iter().filter(|r| r.paired());
+        let waiting = paired.clone().filter(|r| r.state.waiting()).count();
+        let done = paired.filter(|r| r.state.outcome().is_some()).count();
+        (waiting, done)
+    }
+
+    pub fn running(&self) -> Option<usize> {
+        self.rows.iter().position(|r| r.state.running())
+    }
+}
+
+/// The drift graph of a muxed batch pair's donor `k`: the analysis' deviations from one offset,
+/// its levels, and the verification's deviations (should hug 0), all in ms.
+pub fn outcome_drift(o: &Outcome, k: usize) -> Option<Drift> {
+    let m = o.measured.as_ref()?;
+    let a = m.analyses.get(k)?;
+    let after = m.verification.tracks.get(k).map(|t| &t.probes[..]).unwrap_or(&[]);
+    Some(Drift {
+        before: a.probes.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
+        levels: a.segments.iter().map(|s| (s.start, s.end, (s.offset - a.offset) * 1000.0)).collect(),
+        after: after.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
+    })
+}
+
+/// A drift graph's range (ms): the central 80 % of the measurements, levels within a second, at
+/// least ±40 ms around the middle.
+pub fn drift_range(d: &Drift, with_levels: bool) -> (f64, f64) {
+    let mut ys: Vec<f64> = d.before.iter().chain(&d.after).map(|p| p.1).collect();
+    ys.sort_by(f64::total_cmp);
+    if ys.is_empty() {
+        return (-50.0, 50.0);
+    }
+    let mut lo = ys[(ys.len() as f64 * 0.10) as usize].min(0.0);
+    let mut hi = ys[((ys.len() as f64 * 0.90) as usize).min(ys.len() - 1)].max(0.0);
+    if with_levels {
+        for v in d.levels.iter().map(|l| l.2).filter(|v| v.abs() < 1000.0) {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let mid = (lo + hi) / 2.0;
+    let half = ((hi - lo) * 0.6).max(40.0);
+    (mid - half, mid + half)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +377,7 @@ pub enum Update {
     Failed {
         cancelled: bool,
     },
+    BatchDone,
 }
 
 enum Msg {
@@ -255,6 +388,9 @@ enum Msg {
     Muxed(Box<MuxResult>),
     OutputProbed(PathBuf, Result<MediaInfo, String>),
     Failed(String),
+    /// Folder batch: row `k` changed state; the batch ended (cancelled or not).
+    BatchRow(usize, RowState),
+    BatchDone(bool),
 }
 
 /// Called after every worker message so the front end redraws (egui's request_repaint, a TUI's
@@ -326,6 +462,8 @@ pub struct Session {
     pub target_ref: Option<usize>,
     /// Donor whose offsets the measurement lane shows.
     pub focus_donor: usize,
+    pub mode: Mode,
+    pub folders: Folders,
     cancel: Arc<AtomicBool>,
     wake: Waker,
     tx: Sender<Msg>,
@@ -363,6 +501,8 @@ impl Session {
             drop_attachments: false,
             target_ref: None,
             focus_donor: 0,
+            mode: Mode::Single,
+            folders: Folders::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             wake,
             tx,
@@ -806,23 +946,7 @@ impl Session {
     /// stay visible next to outliers and a short level far away (Southpaw's credits are 6 % of the
     /// probes, 6.8 s off); planned levels within a second stay in view, so a nudge is seen to move.
     pub fn drift_fit(&self, i: usize) -> (f64, f64) {
-        let d = self.drift(i);
-        let mut ys: Vec<f64> = d.before.iter().chain(&d.after).map(|p| p.1).collect();
-        ys.sort_by(f64::total_cmp);
-        if ys.is_empty() {
-            return (-50.0, 50.0);
-        }
-        let mut lo = ys[(ys.len() as f64 * 0.10) as usize].min(0.0);
-        let mut hi = ys[((ys.len() as f64 * 0.90) as usize).min(ys.len() - 1)].max(0.0);
-        if self.donor_plan(i).is_some() {
-            for v in d.levels.iter().map(|l| l.2).filter(|v| v.abs() < 1000.0) {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-        let mid = (lo + hi) / 2.0;
-        let half = ((hi - lo) * 0.6).max(40.0);
-        (mid - half, mid + half)
+        drift_range(&self.drift(i), self.donor_plan(i).is_some())
     }
 
     /// What lies at target time `t` for each analyzed donor: an offset or a stretch of original audio.
@@ -889,6 +1013,161 @@ impl Session {
         self.step = Step::Sources;
     }
 
+    // ---- folder batch ----------------------------------------------------------------------
+
+    pub fn set_batch_targets(&mut self, dir: PathBuf) {
+        self.settings.last_dir = Some(dir.clone());
+        self.folders.targets = Some(dir);
+        self.pair_folders();
+    }
+
+    pub fn add_batch_donors(&mut self, dir: PathBuf) {
+        self.settings.last_dir = Some(dir.clone());
+        self.folders.donors.push(dir);
+        self.pair_folders();
+    }
+
+    pub fn remove_batch_targets(&mut self) {
+        self.folders.targets = None;
+        self.pair_folders();
+    }
+
+    pub fn remove_batch_donors(&mut self, i: usize) {
+        if i < self.folders.donors.len() {
+            self.folders.donors.remove(i);
+            self.pair_folders();
+        }
+    }
+
+    /// Read the folders again and pair their files; every pair waits (again).
+    pub fn pair_folders(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let f = &mut self.folders;
+        f.rows.clear();
+        f.files.clear();
+        f.donor_files.clear();
+        f.outputs_left_out = 0;
+        f.error = None;
+        let Some(tdir) = &f.targets else { return };
+        let read = |d: &PathBuf| batch::media_files(d).map_err(|e| format!("{}: {e}", d.display()));
+        let lists = match std::iter::once(tdir).chain(&f.donors).map(read).collect::<Result<Vec<_>, String>>() {
+            Ok(l) => l,
+            Err(e) => {
+                f.error = Some(e);
+                return;
+            }
+        };
+        f.files = lists.iter().map(Vec::len).collect();
+        f.donor_files = lists[1..].to_vec();
+        let (targets, left_out) = batch::without_outputs(&lists[0]);
+        f.outputs_left_out = left_out;
+        let rows: Vec<BatchRow> = batch::pair_slots(&targets, &lists[1..])
+            .into_iter()
+            .map(|(target, donors)| BatchRow { target, donors, state: RowState::Waiting })
+            .collect();
+        let (paired, unpaired): (Vec<BatchRow>, Vec<BatchRow>) = rows.into_iter().partition(|r| r.paired());
+        f.rows = paired.into_iter().chain(unpaired).collect();
+    }
+
+    /// Choose row `row`'s file from donor folder `k` by hand (`None`: no file, the target is left
+    /// out); the row waits again.
+    pub fn set_row_donor(&mut self, row: usize, k: usize, file: Option<PathBuf>) {
+        if self.busy() {
+            return;
+        }
+        let Some(r) = self.folders.rows.get_mut(row) else { return };
+        let Some(slot) = r.donors.get_mut(k) else { return };
+        *slot = match file {
+            Some(p) => Ok((p, Match::Manual)),
+            None => Err("left out".into()),
+        };
+        r.state = RowState::Waiting;
+    }
+
+    /// Make `parent/Targets`, `parent/Donors` and `parent/Output` and use them.
+    pub fn create_batch_layout(&mut self, parent: &Path) -> Result<(), String> {
+        let (t, d, o) = (parent.join("Targets"), parent.join("Donors"), parent.join("Output"));
+        for dir in [&t, &d, &o] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        self.folders.donors.clear();
+        self.folders.donors.push(d);
+        self.folders.out_dir = Some(o);
+        self.set_batch_targets(t);
+        Ok(())
+    }
+
+    pub fn can_run_batch(&self) -> bool {
+        !self.busy() && self.tools.is_ok() && !self.folders.donors.is_empty() && self.folders.counts().0 > 0
+    }
+
+    /// What every pair gets: the automatic dub per donor, every target track kept, the audio format,
+    /// muxer, gap filling and threshold from the settings; existing outputs are skipped.
+    fn batch_options(&self) -> RunOptions {
+        let mkvmerge = self.tools.as_ref().is_ok_and(|t| t.mkvmerge.is_some());
+        RunOptions {
+            analyze: AnalyzeOptions::default(),
+            plan: PlanOptions {
+                // `copy` only works for dubs that need no stretch, splice or fill; automatic copies
+                // those anyway and renders the rest.
+                codec: Codec::parse(self.codec_name()).filter(|c| *c != Codec::Copy),
+                no_fill: !self.settings.fill,
+                muxer: Muxer::parse(self.muxer_name()),
+                mkvmerge_available: mkvmerge,
+                tweaks: MuxTweaks { strict_interleave: self.settings.strict_interleave, ..MuxTweaks::default() },
+                ..PlanOptions::default()
+            },
+            mux: MuxOptions { threshold_ms: self.settings.threshold_ms, ..MuxOptions::default() },
+            out_dir: self.folders.out_dir.clone(),
+            dry_run: false,
+        }
+    }
+
+    /// Run every waiting pair, one after another; a failure does not stop the queue, a cancel does
+    /// (the running pair waits again).
+    pub fn start_batch(&mut self) {
+        if !self.can_run_batch() {
+            return;
+        }
+        let Ok(tools) = self.tools.clone() else { return };
+        let jobs: Vec<(usize, Pair)> = self
+            .folders
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.paired() && r.state.waiting())
+            .map(|(k, r)| {
+                let (donors, how) = r.donors.iter().map(|d| d.clone().unwrap()).unzip();
+                (k, Pair { key: String::new(), target: r.target.clone(), donors, how })
+            })
+            .collect();
+        let opts = self.batch_options();
+        let to = match &opts.out_dir {
+            Some(d) => format!("outputs go to {}", d.display()),
+            None => "outputs go next to each target".to_string(),
+        };
+        self.log(LogKind::Normal, format!("batch: {} pair(s), {to}", jobs.len()));
+        self.phase = Phase::Batch;
+        let p = self.progress();
+        let n = jobs.len();
+        std::thread::spawn(move || {
+            for (done, (k, pair)) in jobs.into_iter().enumerate() {
+                p.send(Msg::BatchRow(k, RowState::Running));
+                p.stage(&format!("{} of {n}: {}", done + 1, report::name(&pair.target)));
+                let r = batch::run_pair(&tools, &pair, &opts, &p);
+                if p.cancelled() {
+                    p.send(Msg::BatchRow(k, RowState::Waiting));
+                    return p.send(Msg::BatchDone(true));
+                }
+                let o = r.unwrap_or_else(|e| Outcome::new(Status::Error, format!("{e:#}")));
+                p.send(Msg::BatchRow(k, RowState::Done(o)));
+            }
+            p.send(Msg::BatchDone(false));
+        });
+    }
+
     // ---- jobs ------------------------------------------------------------------------------
 
     fn progress(&mut self) -> ChanProgress {
@@ -923,6 +1202,7 @@ impl Session {
             }
             Msg::Event(_, Event::Fraction(f)) => self.fraction = f,
             Msg::Event(_, Event::Info(s)) => self.log(LogKind::Dim, format!("  {s}")),
+            Msg::Event(_, Event::Probe(_)) if self.phase == Phase::Batch => {}
             Msg::Event(d, Event::Probe(p)) => {
                 if self.phase == Phase::Muxing {
                     self.verify_live.push(p)
@@ -1011,6 +1291,40 @@ impl Session {
                 if self.result.as_ref().and_then(|r| r.file.as_ref()) == Some(&path) {
                     self.output_info = Some(res);
                 }
+            }
+            Msg::BatchRow(k, state) => {
+                let row = self.folders.rows.get_mut(k)?;
+                if let RowState::Done(o) = &state {
+                    let kind = match o.status {
+                        Status::Pass => LogKind::Good,
+                        Status::Fail | Status::Error => LogKind::Bad,
+                        _ => LogKind::Normal,
+                    };
+                    let line = format!("{:<9} {}  {}", o.status.word(), row.name(), o.detail);
+                    row.state = state;
+                    self.log(kind, line);
+                } else {
+                    row.state = state;
+                }
+            }
+            Msg::BatchDone(cancelled) => {
+                self.phase = Phase::Idle;
+                self.fraction = 1.0;
+                let statuses = self.folders.rows.iter().filter_map(|r| match &r.state {
+                    RowState::Done(o) => Some(o.status),
+                    _ => None,
+                });
+                let (pass, fail) = statuses.fold((0, 0), |(p, f), s| match s {
+                    Status::Pass => (p + 1, f),
+                    Status::Fail | Status::Error => (p, f + 1),
+                    _ => (p, f),
+                });
+                self.stage =
+                    if cancelled { "cancelled".into() } else { format!("batch done: {pass} passed, {fail} failed") };
+                let stage = self.stage.clone();
+                self.log(if cancelled { LogKind::Warn } else { LogKind::Normal }, stage);
+                self.done_job(if cancelled { "Cancelled" } else { "Batch" });
+                return Some(Update::BatchDone);
             }
             Msg::Failed(e) => {
                 self.phase = Phase::Idle;
@@ -1111,5 +1425,36 @@ mod tests {
         assert_eq!(d.segment_nudges_ms, vec![0.0, 0.0, -20.0]);
         d.reset_nudge(Some(2));
         assert_eq!(d.nudge_of(Some(2)), 0.0);
+    }
+
+    #[test]
+    fn folders_pair_into_a_queue_with_the_unpaired_last() {
+        let root = std::env::temp_dir().join(format!("driftless-folders-{}", std::process::id()));
+        let (t, d) = (root.join("t"), root.join("d"));
+        std::fs::create_dir_all(&t).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        for f in [t.join("Show.S01E01.mkv"), t.join("Show.S01E02.mkv"), d.join("show s01e02 GER.mp4")] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let mut s = session();
+        s.set_batch_targets(t.clone());
+        assert!(!s.can_run_batch(), "no donor folder yet");
+        s.add_batch_donors(d.clone());
+        let rows = &s.folders.rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name(), "Show.S01E02.mkv");
+        assert_eq!(rows[0].donors[0].as_ref().unwrap().0, d.join("show s01e02 GER.mp4"));
+        assert!(rows[0].paired() && !rows[1].paired());
+        assert!(rows[1].reason().unwrap().contains("S01E01"));
+        assert_eq!(s.folders.counts(), (1, 0));
+        // The unpaired one paired by hand, then the first left out.
+        s.set_row_donor(1, 0, Some(d.join("show s01e02 GER.mp4")));
+        assert!(s.folders.rows[1].paired());
+        assert_eq!(s.folders.rows[1].weakest(), Some(Match::Manual));
+        s.set_row_donor(0, 0, None);
+        assert_eq!(s.folders.counts(), (1, 0));
+        s.remove_batch_donors(0);
+        assert!(s.folders.rows.iter().all(|r| r.donors.is_empty() && !r.paired()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -7,7 +7,7 @@ use driftless_core::lang;
 use driftless_core::plan::{Codec, Kind, Muxer};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
-use driftless_core::session::{DefaultPick, Phase, Session, Step};
+use driftless_core::session::{DefaultPick, Mode, Phase, Session, Step};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -40,6 +40,13 @@ pub enum Item {
     DropAttachments,
     More,
     AllChecks,
+    /// Folders mode: a chosen folder (`None`: the target folder). Del removes it.
+    Folder(Option<usize>),
+    AddFolder,
+    /// Batch mode: where the outputs go (Enter chooses, Del resets to next to each target).
+    OutDir,
+    /// Batch mode: a row of the queue (Enter chooses its donor files).
+    Pair(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +59,9 @@ pub enum Act {
     OpenFolder,
     NextFilm,
     ChooseFolder,
+    RunBatch,
+    PairAgain,
+    CreateLayout,
 }
 
 /// A clickable part of a row: `nav` parts are cursor stops; others act on `item` with `key`.
@@ -439,12 +449,196 @@ fn progress_card(p: &mut P, app: &App) {
 
 pub fn build(app: &App, w: u16) -> Vec<Row> {
     let mut p = P { rows: vec![], w };
+    if app.s.mode == Mode::Batch {
+        batch(&mut p, app);
+        return p.rows;
+    }
     match app.s.step {
         Step::Sources => sources(&mut p, app),
         Step::Analysis => analysis(&mut p, app),
         Step::Output => output(&mut p, app),
     }
     p.rows
+}
+
+/// `12 media files` for folder `k` (0: the target folder) as last read, and for the target folder
+/// the earlier outputs left out.
+fn media_count(s: &Session, k: usize) -> String {
+    let mut t = s.folders.files.get(k).map(|&n| plural(n, "media file", "media files")).unwrap_or_default();
+    let out = s.folders.outputs_left_out;
+    if k == 0 && out > 0 {
+        t.push_str(&format!(" · {} left out", plural(out, "earlier output", "earlier outputs")));
+    }
+    t
+}
+
+/// Batch mode: the folders (or, before any, the layout they need), the options every pair gets,
+/// the run button and the pairs (the selected pair's detail is drawn on the right).
+fn batch(p: &mut P, app: &App) {
+    let s = &app.s;
+    let f = &s.folders;
+    let busy = s.busy();
+    p.heading("Batch");
+    p.para(
+        "Pairs each target with one file per donor folder and runs the pairs one after another. Every pair \
+         gets the automatic dub; targets that already have its language, or whose output exists, are skipped.",
+        fg(theme::FAINT),
+    );
+    p.blank();
+    match &f.targets {
+        None => {
+            let b = theme::LINE;
+            p.card_top(vec![seg("FOLDER LAYOUT", bold(theme::TEXT_2))], vec![], b, None);
+            p.card_text("Files pair by episode (S01E02, 1x02, E02, Episode 2) or by film title.", fg(theme::MUTED), b);
+            let tree: [(&str, &str, Color, &str); 8] = [
+                ("", "Show/", theme::TEXT_2, "any folder"),
+                ("├─ ", "Targets/", theme::TEXT, "the releases you keep"),
+                ("│  ├─ ", "Show.S01E01.2160p.mkv", theme::MUTED, ""),
+                ("│  └─ ", "Show.S01E02.2160p.mkv", theme::MUTED, ""),
+                ("├─ ", "Donors/", theme::donor(0), "one folder per dub"),
+                ("│  ├─ ", "show e01 german.mp4", theme::MUTED, ""),
+                ("│  └─ ", "show e02 german.mp4", theme::MUTED, ""),
+                ("└─ ", "Output/", theme::TEXT_2, "the new files (optional)"),
+            ];
+            for (guide, name, c, note) in tree {
+                p.card_row(
+                    vec![seg(guide, fg(theme::LINE)), seg(name, fg(c))],
+                    vec![seg(note, fg(theme::FAINT))],
+                    None,
+                    b,
+                );
+            }
+            p.card_row(
+                vec![seg("+ Create these folders…", bold(theme::ACCENT))],
+                vec![seg("choose where", fg(theme::FAINT))],
+                Some(Item::Act(Act::CreateLayout)),
+                b,
+            );
+            p.card_row(
+                vec![seg("+ Choose the target folder", bold(theme::ACCENT))],
+                vec![seg("a", fg(theme::FAINT))],
+                Some(Item::AddFolder),
+                b,
+            );
+            p.card_bottom(b);
+        }
+        Some(d) => {
+            let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = vec![seg("TARGETS ", bold(theme::TEXT_2)), seg(name, bold(theme::TEXT))];
+            p.card_top(title, vec![], theme::LINE, Some(Item::Folder(None)));
+            p.card_text(&d.display().to_string(), fg(theme::MUTED), theme::LINE);
+            p.card_text(&media_count(s, 0), fg(theme::FAINT), theme::LINE);
+            p.card_bottom(theme::LINE);
+        }
+    }
+    for (i, d) in f.donors.iter().enumerate() {
+        let c = theme::donor(i);
+        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = vec![seg(format!("DONORS D{} ", i + 1), bold(c)), seg(name, bold(theme::TEXT))];
+        p.card_top(title, vec![], c, Some(Item::Folder(Some(i))));
+        p.card_text(&d.display().to_string(), fg(theme::MUTED), c);
+        p.card_text(&media_count(s, i + 1), fg(theme::FAINT), c);
+        p.card_bottom(c);
+    }
+    if f.targets.is_some() && !busy {
+        let text = if f.donors.is_empty() {
+            "+ Add a donor folder (the releases with the dub)"
+        } else {
+            "+ Add another donor folder"
+        };
+        p.row(vec![seg(text, bold(theme::ACCENT))], vec![seg("a", fg(theme::FAINT))], Some(Item::AddFolder));
+    }
+    if let Some(e) = &f.error {
+        p.para(e, fg(theme::BAD));
+    }
+
+    p.blank();
+    p.section("Output");
+    let out = match &f.out_dir {
+        Some(d) => short_dir(&d.display().to_string(), 40),
+        None => "next to each target".into(),
+    };
+    p.row(
+        vec![seg("Folder       ", fg(theme::MUTED)), seg(out, fg(theme::TEXT))],
+        vec![seg(if f.out_dir.is_some() { "Enter · Del resets" } else { "Enter" }, fg(theme::FAINT))],
+        Some(Item::OutDir),
+    );
+    p.row(
+        vec![seg("Audio format ", fg(theme::MUTED)), seg(format!("‹ {} ›", batch_codec(s)), fg(theme::TEXT))],
+        vec![seg("Space", fg(theme::FAINT))],
+        Some(Item::Codec),
+    );
+    p.row(
+        vec![seg("Muxer        ", fg(theme::MUTED)), seg(format!("‹ {} ›", s.muxer_name()), fg(theme::TEXT))],
+        vec![seg("Space", fg(theme::FAINT))],
+        Some(Item::Muxer),
+    );
+    let thr = match &app.edit {
+        Some(e) if e.target == EditTarget::Threshold => editing(&e.buf),
+        _ => seg(format!("{:.0} ms", s.settings.threshold_ms), fg(theme::TEXT)),
+    };
+    p.row(
+        vec![seg("Verify       ", fg(theme::MUTED)), thr],
+        vec![seg("- + · Enter types", fg(theme::FAINT))],
+        Some(Item::Threshold),
+    );
+    p.row(
+        vec![tick(s.settings.fill), seg("Fill stretches without dub", fg(theme::TEXT))],
+        vec![seg("original audio", fg(theme::FAINT))],
+        Some(Item::Fill),
+    );
+
+    p.blank();
+    if s.phase == Phase::Batch {
+        progress_card(p, app);
+        return;
+    }
+    let (waiting, done) = f.counts();
+    let text = match (waiting, done) {
+        (0, 0) => "nothing to run".to_string(),
+        (w, 0) => format!("{} waiting", plural(w, "pair", "pairs")),
+        (w, d) => format!("{w} waiting · {d} done"),
+    };
+    p.line(vec![seg(text, fg(theme::MUTED))]);
+    let w = p.w as usize;
+    let label = format!("{:^w$}", format!("Run {}  F6", plural(waiting, "pair", "pairs")));
+    let st = if s.can_run_batch() { theme::primary() } else { theme::chip() };
+    p.buttons(vec![(label, st, Item::Act(Act::RunBatch))], vec![]);
+    if f.targets.is_some() {
+        p.buttons(vec![(" Pair again ".into(), theme::chip(), Item::Act(Act::PairAgain))], vec![]);
+    }
+    if f.rows.is_empty() {
+        return;
+    }
+    p.blank();
+    let paired = f.rows.iter().filter(|r| r.paired()).count();
+    let mut title = format!("Pairs · {paired}");
+    if f.rows.len() > paired {
+        title.push_str(&format!(" · {} unpaired", f.rows.len() - paired));
+    }
+    p.section(&title);
+    for (k, row) in f.rows.iter().enumerate() {
+        let (word, st) = super::draw::status_word(row);
+        let flag = match row.weakest() {
+            _ if !row.paired() => seg("", fg(theme::FAINT)),
+            Some(driftless_core::batch::Match::Similar) => seg("check", fg(theme::WARN_TEXT)),
+            Some(driftless_core::batch::Match::Manual) => seg("chosen", fg(theme::FAINT)),
+            _ => seg("", fg(theme::FAINT)),
+        };
+        p.row(
+            vec![seg(format!("{word:^10}"), st), seg(format!(" {}", row.name()), fg(theme::TEXT))],
+            vec![flag],
+            Some(Item::Pair(k)),
+        );
+    }
+}
+
+/// The audio format the batch uses (`copy` runs as automatic).
+pub fn batch_codec(s: &Session) -> &'static str {
+    match s.codec_name() {
+        "copy" => "auto",
+        c => c,
+    }
 }
 
 fn sources(p: &mut P, app: &App) {

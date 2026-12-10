@@ -18,6 +18,15 @@ editors, so the picture reads true) and restrained colour.
   timeline is the shared workspace of every step.
 - The timeline's lanes share one time axis: ruler with check markers, picture, target audio, one lane
   per donor, measurements.
+- Mode switch beside the name: Single / Batch as one 28 px segmented control on the ground colour,
+  the chosen side raised (not accent: it is a place, not an action).
+- Batch mode keeps single mode's frame: the left panel holds the folders (target, donor folders,
+  output; before any folder, the expected layout as a drawn file tree with the ways in), the options
+  and Run. Where single mode has the player and the timeline, the queue is a table: status, target,
+  one column per donor folder (the file as a choice, how it matched), result (where the file goes or
+  went, the drift before and after as median and p95, buttons for the drift graph and the folder);
+  the drift graph opens across the full width under its row.
+- Step buttons: 10 px before the badge and after the label, whatever the label's length.
 
 ## Colour roles
 

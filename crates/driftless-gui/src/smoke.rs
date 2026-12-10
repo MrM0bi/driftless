@@ -6,10 +6,14 @@
 //! saves `<dir>/playing.bmp` (with `DRIFTLESS_GUI_SMOKE_NUDGE=<ms>` after nudging the segment at the
 //! playhead; `_COMPARE`, `_AB`, `_LOOP` turn on the split picture, A/B and the loop). With `DRIFTLESS_GUI_SMOKE_OUT=<file.mkv>` it shows the output step
 //! (`<dir>/output.bmp`), muxes and verifies into that file (overwriting it) and saves
-//! `<dir>/muxed.bmp`. `<dir>/log.txt` gets the log; then the
-//! window closes.
+//! `<dir>/muxed.bmp`. With `DRIFTLESS_GUI_SMOKE_BATCH=1` the GUI starts in batch mode and the
+//! command line holds folders instead (target folder, then donor folders; `DRIFTLESS_GUI_SMOKE_OUT`
+//! is the output folder): it saves the queue (`batch-queue.bmp`; without folders only that, the
+//! first-run layout), runs it, saves it while running (`batch-running.bmp`), when done
+//! (`batch.bmp`) and with the drift graphs open (`batch-drift.bmp`). `<dir>/log.txt` gets the log;
+//! then the window closes.
 
-use crate::app::{App, Phase, Step};
+use crate::app::{App, Mode, Phase, Step};
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -21,6 +25,8 @@ pub struct Smoke {
     /// Segment nudge (ms) applied at the playhead during the play step.
     nudge: Option<f64>,
     out: Option<PathBuf>,
+    pub folders: bool,
+    shot_running: bool,
     state: State,
 }
 
@@ -32,6 +38,10 @@ enum Shot {
     Output,
     Playing,
     Muxed,
+    Folders,
+    BatchRunning,
+    BatchDrift,
+    Batch,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -44,6 +54,7 @@ enum State {
     WaitShot(Shot),
     Playing(Instant),
     Muxing,
+    Batch,
     Done,
 }
 
@@ -54,6 +65,8 @@ impl Smoke {
             play: std::env::var_os("DRIFTLESS_GUI_SMOKE_PLAY").is_some(),
             nudge: std::env::var("DRIFTLESS_GUI_SMOKE_NUDGE").ok().and_then(|v| v.parse().ok()),
             out: std::env::var_os("DRIFTLESS_GUI_SMOKE_OUT").map(PathBuf::from),
+            folders: std::env::var_os("DRIFTLESS_GUI_SMOKE_BATCH").is_some(),
+            shot_running: false,
             state: State::default(),
         }
     }
@@ -64,7 +77,14 @@ impl Smoke {
         let probed =
             app.target.as_ref().is_some_and(|t| t.info.is_some()) && app.donors.iter().all(|d| d.src.info.is_some());
         let state = app.smoke.state;
+        let running_far = app.folders.running().is_some() && app.fraction > 0.5;
         app.smoke.state = match state {
+            State::WaitProbe if app.smoke.folders => State::Settle(Shot::Folders, 0),
+            State::Batch if app.phase == Phase::Idle => State::Settle(Shot::Batch, 0),
+            State::Batch if running_far && !app.smoke.shot_running => {
+                app.smoke.shot_running = true;
+                State::Settle(Shot::BatchRunning, 0)
+            }
             State::WaitProbe if probed && app.lanes.thumbs.iter().filter(|t| t.1.is_some()).count() > 20 => {
                 State::Settle(Shot::Sources, 0)
             }
@@ -104,6 +124,10 @@ impl Smoke {
                     Shot::Output => "output.bmp",
                     Shot::Playing => "playing.bmp",
                     Shot::Muxed => "muxed.bmp",
+                    Shot::Folders => "batch-queue.bmp",
+                    Shot::BatchDrift => "batch-drift.bmp",
+                    Shot::BatchRunning => "batch-running.bmp",
+                    Shot::Batch => "batch.bmp",
                 };
                 let _ = std::fs::write(dir.join(name), bmp(&img));
                 let mut log: Vec<String> = app.log.iter().map(|(_, l)| l.clone()).collect();
@@ -121,6 +145,29 @@ impl Smoke {
     }
 
     fn next(app: &mut App, after: Shot) -> State {
+        match after {
+            Shot::Folders if app.folders.targets.is_none() => {}
+            Shot::Batch => {
+                for r in &app.folders.rows {
+                    app.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("drift-open", &r.target)), true));
+                }
+                return State::Settle(Shot::BatchDrift, 0);
+            }
+            Shot::Folders => {
+                app.folders.out_dir = app.smoke.out.clone();
+                app.start_batch();
+                return State::Batch;
+            }
+            Shot::BatchRunning if app.folders.rows.iter().any(|r| r.state.running()) => {
+                return State::Batch;
+            }
+            Shot::BatchRunning => return State::Settle(Shot::Batch, 0),
+            _ => {}
+        }
+        if app.mode == Mode::Batch {
+            app.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return State::Done;
+        }
         if after == Shot::Sources {
             if app.can_analyze() {
                 app.start_analysis();

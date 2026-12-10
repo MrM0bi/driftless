@@ -133,7 +133,10 @@ Cancel, and closing the window while a job runs, SHALL cancel the job before the
 With `DRIFTLESS_GUI_SMOKE=<dir>` the GUI SHALL screenshot the sources step, analyze, screenshot the
 analysis; with `_PLAY` play the first spot to check and screenshot it; with `_OUT=<file>` screenshot
 the output step, mux and verify into that file and screenshot the result; then close. The log
-(with the player's position and frame time) goes to `<dir>/log.txt`.
+(with the player's position and frame time) goes to `<dir>/log.txt`. With `_BATCH=1` it
+starts in batch mode and the arguments are folders (target folder, donor folders; `_OUT` the output
+folder): it screenshots the queue (without folders only that: the folder layout), runs it,
+screenshots it while running, when done and with the drift graphs open, then closes.
 
 #### Scenario: Smoke run
 - **WHEN** `DRIFTLESS_GUI_SMOKE=dir driftless-gui TARGET DONOR...` runs

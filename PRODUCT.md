@@ -45,7 +45,8 @@ offset and leave the checking to the user.
 - Several donors per output; per file the user chooses tracks: target audio/subtitles kept, donor
   audio/subtitles added (subtitles retimed with the same map). Language, title, default flag, codec,
   nudge, gap filling, muxer.
-- Batch mode pairs folders (S01E02 or film title); in the CLI today.
+- Batch mode pairs folders (episode or film title, also across naming schemes): `driftless batch`,
+  and batch mode (a queue with manual pairing and drift graphs) in the GUI and the TUI.
 - Built-in preview player requested: target video with the planned dub, switchable to the original
   audio, from any point of the plot; needs an audio output library (native, no web).
 - Everything runs locally; no network, no accounts.
