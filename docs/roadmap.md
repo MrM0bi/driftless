@@ -15,7 +15,7 @@
 | 10 | MCP server for AI agents (`driftless mcp`: find, probe, analyze, mux, verify, batch as jobs) | done |
 | 11 | GUI on Linux (portal file dialogs, show in folder, narrow-window layout); macOS later | done |
 | 12 | batch mode in the GUI and TUI: folders run as a queue, fuzzy episode/title pairing, manual pairing, drift graphs (one runner with `driftless batch`) | done |
-| 13 | movie frames in the TUI on terminals with image support (kitty protocol, sixel) | planned |
+| 13 | ~~movie frames in the TUI~~ (dropped 2026-12-10: the TUI stays text; pictures are the GUI's) | dropped |
 
 ## Merged from the surveyed tools
 
@@ -36,7 +36,5 @@
 
 ## Open ideas
 
-- **Center-free analysis downmix** (remuxy): leave out the dialogue centre channel of 5.1/7.1
-  references when measuring a dub against an original.
-- **Same-language donors merged**: a second donor of the same language filling scenes the first
-  lacks before falling back to the original audio.
+- ~~**Center-free analysis downmix**~~ (remuxy): tried 2026-12-10, rejected: fewer confident
+  measurements on both test sets (numbers in `docs/algorithm.md`, Features).

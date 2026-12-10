@@ -19,6 +19,12 @@ target_time = donor_time / speed + offset(segment)
 - ffmpeg decodes one audio track to mono 8 kHz f32, high-passed at 100 Hz. The resampler's
   anti-alias filter supplies the upper edge (~3.8 kHz): the band where dialogue-independent music
   and effects (the M&E stem both mixes share) carry most transients.
+- The downmix keeps every channel, the centre included. Measured 2026-12-10 against a centre-free
+  downmix (FL+FR of the 5.1/7.1 target) and additionally the stereo dub as L−R: without the centre
+  the confident probes fell from 404 to 386 of 744 (Southpaw) and from 390 to 334 of 609 (The Wild
+  Robot; median correlation 0.69 → 0.47), with the same segments and offsets; L−R left 58 and 116.
+  The centre carries far more shared effects and foley than differing dialogue, and a stereo dub
+  folds its own centre into L and R anyway.
 - Envelope: log energy over 2 ms windows at a 1 ms hop, floor -70 dB. Envelopes, not waveforms,
   because the dub's dialogue differs from the original's; raw waveform correlation collapses in
   dialogue scenes while energy transients of the shared M&E stem still line up.
