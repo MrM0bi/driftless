@@ -43,7 +43,9 @@ editors, so the picture reads true) and restrained colour.
 
 egui's default proportional face for UI, monospace only for measurements and timecodes; sizes
 11.5 (small labels), 13.5 (body), 15 (results), 19 (step heading). Uppercase small labels only for
-section names inside a panel. Radii 6 (controls) and 8 (cards); cards are flat (border or tint, never
+section names inside a panel. The name in the header is a wordmark, the only place a second face
+appears: Schibsted Grotesk Bold 18 (`assets/fonts`, OFL, embedded), lowercase, after the icon's
+small-size arcs drawn at 22 px (`icon::brand`); sturdy and compact, calm next to the coloured arcs. Radii 6 (controls) and 8 (cards); cards are flat (border or tint, never
 both with a shadow); no one-sided bars. Icons are drawn (play, pause, skip, check, cross, diamond),
 never font glyphs.
 
