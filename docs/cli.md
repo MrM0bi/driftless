@@ -4,6 +4,7 @@
 driftless TARGET DONOR... [options] # mux (same as `driftless mux`, every mux option works)
 driftless [FILE]                   # terminal UI (same as `driftless tui`)
 driftless tui     [TARGET] [DONOR...]
+driftless mcp                      # MCP server on stdin/stdout for AI agents (docs/agents.md)
 driftless analyze TARGET DONOR... [analysis] [tracks] [--json]
 driftless mux     TARGET DONOR... [analysis] [tracks] [--threshold-ms 40] [--keep-failed] [--force]
                                   [--integrity] [--report FILE]

@@ -1,5 +1,6 @@
 //! `driftless` command-line interface and terminal UI.
 
+mod mcp;
 mod tui;
 
 use anyhow::{Result, bail};
@@ -111,6 +112,9 @@ enum Cmd {
         #[command(flatten)]
         out: OutputOpts,
     },
+    /// Model Context Protocol server on stdin/stdout, so AI agents can probe, analyze, mux and verify
+    /// (`claude mcp add driftless -- driftless mcp`; docs/agents.md).
+    Mcp,
     /// Interactive terminal UI (the default with one file or none).
     Tui {
         /// The release whose video is kept, then one or more donors.
@@ -315,9 +319,31 @@ impl Term {
 
 static TERM: std::sync::OnceLock<Term> = std::sync::OnceLock::new();
 
+/// Where a command's results and progress go: the terminal, or an MCP job.
+pub(crate) trait Out: Progress {
+    /// Ends an in-place progress line.
+    fn done(&self) {}
+    /// A line of results (stdout on the terminal).
+    fn line(&self, s: &str);
+    /// `self` as a plain progress receiver (no trait upcasting before Rust 1.86).
+    fn progress(&self) -> &dyn Progress;
+}
+
+impl Out for Term {
+    fn done(&self) {
+        Term::done(self)
+    }
+    fn line(&self, s: &str) {
+        println!("{s}");
+    }
+    fn progress(&self) -> &dyn Progress {
+        self
+    }
+}
+
 /// `driftless TARGET DONOR... [options]` means `driftless mux ...`; a single file opens the TUI with it.
 fn with_default_command(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "tui", "help"];
+    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "mcp", "tui", "help"];
     let first = args.iter().skip(1).position(|a| !matches!(a.to_str(), Some("-q" | "--quiet"))).map(|k| k + 1);
     let Some(k) = first else { return args };
     let a = args[k].to_string_lossy();
@@ -332,6 +358,13 @@ fn with_default_command(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsSt
 fn main() {
     let cli = Cli::parse_from(with_default_command(std::env::args_os().collect()));
     let cmd = cli.cmd.unwrap_or(Cmd::Tui { files: vec![] });
+    if let Cmd::Mcp = cmd {
+        if let Err(e) = mcp::serve() {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Cmd::Tui { files } = cmd {
         if let Err(e) = tui::run(files) {
             eprintln!("error: {e:#}");
@@ -513,7 +546,7 @@ fn analyze_all(
     donors: &[PathBuf],
     an: &AnalysisOpts,
     tr: &TrackOpts,
-    term: &Term,
+    term: &dyn Out,
 ) -> Result<(MediaInfo, Vec<(Analysis, MediaInfo)>)> {
     let t = probe(tools, target)?;
     let mut out = Vec::new();
@@ -522,27 +555,23 @@ fn analyze_all(
         if donors.len() > 1 {
             term.stage(&format!("donor {} of {}: {}", i + 1, donors.len(), d.name()));
         }
-        let a = analyze::analyze(tools, &t, &d, &analyze_opts(an, tr, i), term)?;
+        let a = analyze::analyze(tools, &t, &d, &analyze_opts(an, tr, i), term.progress())?;
         out.push((a, d));
     }
     Ok((t, out))
 }
 
-fn print_analyses(donors: &[(Analysis, MediaInfo)]) {
+fn print_analyses(term: &dyn Out, donors: &[(Analysis, MediaInfo)]) {
     for (i, (a, _)) in donors.iter().enumerate() {
         if donors.len() > 1 {
-            println!("== donor {} ==", i + 1);
+            term.line(&format!("== donor {} ==", i + 1));
         }
-        print(report::analysis_lines(a));
-        println!();
+        term.line(&report::analysis_lines(a).join("\n"));
+        term.line("");
     }
 }
 
-fn print(lines: Vec<String>) {
-    println!("{}", lines.join("\n"));
-}
-
-fn run(cmd: Cmd, term: &Term) -> Result<i32> {
+pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
     let tools = Tools::locate()?;
     match cmd {
         Cmd::Analyze { common, track, json } => {
@@ -552,10 +581,10 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
             let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
             if json {
                 let analyses: Vec<&Analysis> = donors.iter().map(|d| &d.0).collect();
-                println!("{}", serde_json::to_string_pretty(&json!({ "analyses": analyses, "plan": plan }))?);
+                term.line(&serde_json::to_string_pretty(&json!({ "analyses": analyses, "plan": plan }))?);
             } else {
-                print_analyses(&donors);
-                print(report::plan_lines(&plan, &t, &probes));
+                print_analyses(term, &donors);
+                term.line(&report::plan_lines(&plan, &t, &probes).join("\n"));
             }
             Ok(0)
         }
@@ -579,21 +608,21 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
             pipeline::check_output(&plan, out.force)?;
             term.done();
             let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
-            print_analyses(&donors);
-            print(report::plan_lines(&plan, &t, &probes));
-            let r = pipeline::mux_and_verify(&tools, &plan, &t, &probes, &mux_opts, term)?;
+            print_analyses(term, &donors);
+            term.line(&report::plan_lines(&plan, &t, &probes).join("\n"));
+            let r = pipeline::mux_and_verify(&tools, &plan, &t, &probes, &mux_opts, term.progress())?;
             term.done();
-            println!();
-            print(report::verification_lines(&r.verification));
+            term.line("");
+            term.line(&report::verification_lines(&r.verification).join("\n"));
             if let Some(path) = &out.report {
                 let analyses: Vec<&Analysis> = donors.iter().map(|d| &d.0).collect();
                 let body = json!({ "analyses": analyses, "plan": plan, "verification": r.verification });
                 std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
             }
             match (&r.file, r.pass) {
-                (Some(f), true) => println!("\nPASS  wrote {}", f.display()),
-                (Some(f), false) => println!("\nFAIL  verification failed; kept {}", f.display()),
-                (None, _) => println!("\nFAIL  verification failed; output removed (use --keep-failed to keep it)"),
+                (Some(f), true) => term.line(&format!("\nPASS  wrote {}", f.display())),
+                (Some(f), false) => term.line(&format!("\nFAIL  verification failed; kept {}", f.display())),
+                (None, _) => term.line("\nFAIL  verification failed; output removed (use --keep-failed to keep it)"),
             }
             Ok(if r.pass { 0 } else { 2 })
         }
@@ -615,21 +644,28 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
                 }],
                 new_subs: vec![],
             };
-            let v =
-                verify::verify(&tools, &output, &t, &exp, threshold_ms, decode::default_cache_dir().as_deref(), term)?;
+            let v = verify::verify(
+                &tools,
+                &output,
+                &t,
+                &exp,
+                threshold_ms,
+                decode::default_cache_dir().as_deref(),
+                term.progress(),
+            )?;
             term.done();
             if json {
-                println!("{}", serde_json::to_string_pretty(&v)?);
+                term.line(&serde_json::to_string_pretty(&v)?);
             } else {
-                print(report::verification_lines(&v));
-                println!("\n{}", if v.pass { "PASS" } else { "FAIL" });
+                term.line(&report::verification_lines(&v).join("\n"));
+                term.line(&format!("\n{}", if v.pass { "PASS" } else { "FAIL" }));
             }
             Ok(if v.pass { 0 } else { 2 })
         }
         Cmd::Batch { targets, donor_dirs, out_dir, dry_run, an, track, out } => {
             batch(&tools, &targets, &donor_dirs, out_dir.as_deref(), dry_run, &an, &track, &out, term)
         }
-        Cmd::Tui { .. } => unreachable!("handled in main"),
+        Cmd::Tui { .. } | Cmd::Mcp => unreachable!("handled in main"),
     }
 }
 
@@ -668,7 +704,7 @@ fn batch(
     an: &AnalysisOpts,
     track: &TrackOpts,
     out: &OutputOpts,
-    term: &Term,
+    term: &dyn Out,
 ) -> Result<i32> {
     use driftless_core::batch;
     if track.output.is_some() {
@@ -721,7 +757,7 @@ fn batch(
                 integrity: out.integrity,
                 cache_dir: if an.no_cache { None } else { decode::default_cache_dir() },
             };
-            let r = pipeline::mux_and_verify(tools, &plan, &t, &probes, &mux_opts, term)?;
+            let r = pipeline::mux_and_verify(tools, &plan, &t, &probes, &mux_opts, term.progress())?;
             term.done();
             let detail = r
                 .verification
@@ -743,13 +779,13 @@ fn batch(
             "error" => code = code.max(1),
             _ => {}
         }
-        println!("{status:<9} {name}  {detail}");
+        term.line(&format!("{status:<9} {name}  {detail}"));
         rows.push((name, status, detail));
     }
-    println!();
-    println!("{} pair(s), {} unpaired", pairs.len(), unpaired.len());
+    term.line("");
+    term.line(&format!("{} pair(s), {} unpaired", pairs.len(), unpaired.len()));
     for (name, status, detail) in &rows {
-        println!("  {status:<9} {name}  {detail}");
+        term.line(&format!("  {status:<9} {name}  {detail}"));
     }
     if let Some(path) = &out.report {
         let body: Vec<_> = rows.iter().map(|(n, s, d)| json!({ "file": n, "status": s, "detail": d })).collect();

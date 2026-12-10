@@ -45,6 +45,7 @@ driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--codec auto] [--default] [
 driftless mux TARGET DONOR1 DONOR2 --add D1:a0 --add D2:s1 --keep-subs none   # several donors, chosen tracks
 driftless batch SEASON_DIR DUB_DIR --dry-run                                   # pair S01E01... and mux each
 driftless verify OUT.mkv --target TARGET  # check any muxed file
+driftless mcp                             # MCP server for AI agents (docs/agents.md)
 ```
 
 All options: [docs/cli.md](docs/cli.md) or `driftless --help`.

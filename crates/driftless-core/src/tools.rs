@@ -40,6 +40,8 @@ impl Tools {
 pub fn command(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
+    // Never inherit stdout: `driftless mcp` speaks its protocol there. Callers that read it pipe it.
+    c.stdout(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -84,7 +86,12 @@ fn find(name: &str, env: &str) -> Result<PathBuf> {
 
 /// Run a command to completion and return stdout; stderr goes into the error on failure.
 pub fn run_capture(cmd: &mut Command) -> Result<Vec<u8>> {
-    let out = cmd.stdin(Stdio::null()).output().with_context(|| format!("failed to start {:?}", cmd.get_program()))?;
+    let out = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("failed to start {:?}", cmd.get_program()))?;
     if !out.status.success() {
         bail!(
             "{:?} failed ({}): {}",

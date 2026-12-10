@@ -86,6 +86,7 @@ sharing `CARGO_HOME` stalled for an hour.
 |-------|--------|
 | Algorithm: features, search, fit, segments, rendering, verification | `docs/algorithm.md` |
 | CLI commands, options, exit codes, report JSON | `docs/cli.md` (+ `driftless --help`) |
+| MCP server for AI agents (`driftless mcp`): tools, jobs, setup | `docs/agents.md` |
 | Test media, expected results, regression tests | `docs/testing.md` |
 | Roadmap and open ideas | `docs/roadmap.md` |
 | Change workflow | `docs/implementation-checklist.md` |
