@@ -98,10 +98,8 @@ enum Cmd {
     },
     /// Interactive terminal UI (the default without a subcommand).
     Tui {
-        /// The release whose video is kept.
-        target: Option<PathBuf>,
-        /// The release carrying the dub.
-        donor: Option<PathBuf>,
+        /// The release whose video is kept, then one or more donors.
+        files: Vec<PathBuf>,
     },
 }
 
@@ -304,9 +302,9 @@ static TERM: std::sync::OnceLock<Term> = std::sync::OnceLock::new();
 
 fn main() {
     let cli = Cli::parse();
-    let cmd = cli.cmd.unwrap_or(Cmd::Tui { target: None, donor: None });
-    if let Cmd::Tui { target, donor } = cmd {
-        if let Err(e) = tui::run(target, donor) {
+    let cmd = cli.cmd.unwrap_or(Cmd::Tui { files: vec![] });
+    if let Cmd::Tui { files } = cmd {
+        if let Err(e) = tui::run(files) {
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }

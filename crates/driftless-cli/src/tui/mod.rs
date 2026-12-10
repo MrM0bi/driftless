@@ -1,700 +1,1141 @@
-//! Terminal UI: pick files, analyze with a live offset plot, adjust options, confirm, mux, and
-//! read the verification. All work runs on a worker thread through the same core pipeline as the
-//! CLI; the UI only renders events.
+//! Terminal UI, derived from the GUI: the same three steps (sources → analysis → output and verify)
+//! over the same shared session (`driftless_core::session`), the step panel on the left, a playhead
+//! strip where the GUI has its player, and the timeline below it. Everything works by key (shown in
+//! the footer) and by mouse (clicks on rows, buttons, steps and key chips; click, drag and scroll in
+//! the timeline). Pasting or dropping file paths adds files.
 
+mod draw;
+mod panel;
 mod picker;
-mod ui;
+mod theme;
 
 use anyhow::Result;
-use driftless_core::analyze::{self, Analysis, AnalyzeOptions, Probe};
-use driftless_core::pipeline::{self, MuxOptions, MuxResult};
-use driftless_core::plan::{ALL_TRACKS, DefaultAudio, DonorOptions, Kind, TrackNames};
-use driftless_core::probe::MediaInfo;
-use driftless_core::{Codec, Event, Plan, PlanOptions, Progress, Tools, probe};
-use picker::Picker;
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use driftless_core::Tools;
+use driftless_core::lang;
+use driftless_core::plan::Kind;
+use driftless_core::session::{self, DefaultPick, Session, Settings, Step, Update};
+use panel::{Act, Item, Row};
+use picker::{Picker, Purpose};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
-/// Editable fields, in focus order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    Target,
-    Donor,
+/// Points of the level lanes.
+const LEVEL_POINTS: usize = 2000;
+
+/// Something clickable on screen, recorded while drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    /// Act as if this key was pressed.
+    Key(KeyCode),
+    /// A panel row's item: move the cursor there, then press `key` (`None`: the item's default).
+    Row(usize, Option<KeyCode>),
+    /// The timeline's plot area (x maps to time).
+    Timeline,
+    /// The drift viewer of the timeline: shows this donor.
+    FocusDonor(usize),
+    /// An entry of the open popup's list.
+    Popup(usize),
+}
+
+/// A field being typed into.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditTarget {
     Output,
-    Lang,
-    DubTrack,
-    Codec,
-    Nudge,
-    Default,
-    Linear,
-    Fill,
+    Nudge(usize, Option<usize>),
     Threshold,
+    Title(Option<usize>, Kind, usize),
 }
 
-const FIELDS: [Field; 11] = [
-    Field::Target,
-    Field::Donor,
-    Field::Output,
-    Field::Lang,
-    Field::DubTrack,
-    Field::Codec,
-    Field::Nudge,
-    Field::Default,
-    Field::Linear,
-    Field::Fill,
-    Field::Threshold,
-];
-
-const CODECS: [&str; 7] = ["auto", "copy", "flac", "aac", "ac3", "eac3", "opus"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Idle,
-    Analyzing,
-    Muxing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChartMode {
-    /// Deviation from the linear fit in ms (shows edit steps).
-    Residual,
-    /// Raw offset curve, target minus donor time in seconds.
-    Offset,
+pub struct Edit {
+    pub target: EditTarget,
+    pub buf: String,
 }
 
 pub enum Popup {
     Picker(Picker),
-    Confirm { overwrite: bool },
+    Confirm,
     Help,
+    Log,
+    /// Language list with a filter: (target of the name, filter, selection).
+    Lang {
+        donor: Option<usize>,
+        kind: Kind,
+        track: usize,
+        filter: String,
+        sel: usize,
+    },
 }
 
-/// Messages from worker threads.
-enum Msg {
-    Event(Event),
-    Probed(Field, Result<MediaInfo, String>),
-    Analyzed(Box<Analysis>),
-    Muxed(Box<MuxResult>),
-    Failed(String),
+/// A loaded level: whose (`None`: the target's), the points, the duration they cover.
+type LevelMsg = (Option<usize>, Vec<f32>, f64);
+
+/// Timeline levels loaded in the background (from the analysis cache).
+#[derive(Default)]
+pub struct Levels {
+    pub target: Option<Vec<f32>>,
+    /// Per session donor: level over the donor's own time, and that duration.
+    pub donors: Vec<(usize, Vec<f32>, f64)>,
+    rx: Option<Receiver<LevelMsg>>,
 }
 
-struct ChanProgress {
-    tx: Sender<Msg>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Progress for ChanProgress {
-    fn event(&self, e: Event) {
-        let _ = self.tx.send(Msg::Event(e));
-    }
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LogKind {
-    Normal,
-    Dim,
-    Good,
-    Warn,
-    Bad,
+/// A press in the timeline: where, and whether it has become a drag.
+#[derive(Clone, Copy)]
+struct Drag {
+    col: u16,
+    view: (f64, f64),
+    moved: bool,
 }
 
 pub struct App {
-    pub tools: Option<Tools>,
-    pub focus: usize,
-    pub target: String,
-    pub donor: String,
-    pub output: String,
-    pub lang: String,
-    pub dub_track: String,
-    pub codec: usize,
-    pub nudge: String,
-    pub default: bool,
-    pub linear: bool,
-    pub fill: bool,
-    pub threshold: String,
-    pub target_info: Option<Result<MediaInfo, String>>,
-    pub donor_info: Option<Result<MediaInfo, String>>,
-    pub phase: Phase,
-    pub stage: String,
-    pub fraction: f64,
-    /// Live probes of the running (or last) analysis / verification.
-    pub live: Vec<Probe>,
-    pub verify_live: Vec<Probe>,
-    pub analysis: Option<Analysis>,
-    pub plan: Option<Result<Plan, String>>,
-    pub result: Option<MuxResult>,
-    pub log: Vec<(LogKind, String)>,
+    pub s: Session,
+    /// Panel rows of the last frame (the key handler works on what is shown).
+    pub rows: Vec<Row>,
+    /// Index into the navigable items of `rows`, and that item (kept across rebuilds).
+    pub cursor: usize,
+    pub cursor_item: Option<Item>,
+    pub scroll: usize,
+    /// The panel scrolls to keep the cursor in view (off after a wheel scroll, on again by key).
+    pub follow: bool,
+    pub playhead: f64,
+    /// Visible timeline range (seconds).
+    pub view: (f64, f64),
+    /// The strip's nudge works on the segment at the playhead (else on the whole dub).
+    pub nudge_segment: bool,
+    /// Donors whose segment list is open in the analysis step.
+    pub expanded: Vec<usize>,
+    pub more_options: bool,
+    pub show_checks: bool,
     pub popup: Option<Popup>,
-    pub chart: ChartMode,
-    cancel: Arc<AtomicBool>,
+    pub edit: Option<Edit>,
+    pub levels: Levels,
+    /// Clickable areas of the last frame, and the timeline's plot area.
+    pub hits: Vec<(Rect, Hit)>,
+    pub plot: Rect,
+    /// A short message in the footer (what a key did, why nothing happened).
+    pub toast: Option<(String, Instant)>,
+    drag: Option<Drag>,
     quit_when_idle: bool,
     quit: bool,
-    tx: Sender<Msg>,
-    rx: Receiver<Msg>,
 }
 
-pub fn run(target: Option<PathBuf>, donor: Option<PathBuf>) -> Result<()> {
-    let mut app = App::new(target, donor);
-    match Tools::locate() {
-        Ok(t) => app.tools = Some(t),
-        Err(e) => app.log(LogKind::Bad, format!("{e:#}")),
-    }
-    if !app.target.is_empty() {
-        app.probe(Field::Target);
-    }
-    if !app.donor.is_empty() {
-        app.probe(Field::Donor);
-    }
-    if app.target.is_empty() {
-        app.log(LogKind::Dim, "Pick the target (video to keep) and the donor (carries the dub), then F5.".into());
-    }
+pub fn run(files: Vec<PathBuf>) -> Result<()> {
+    let tools = Tools::locate().map_err(|e| format!("{e:#}"));
+    let mut app = App::new(tools, load_settings());
+    app.s.add_files(files);
 
     let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let res = (|| -> Result<()> {
         while !app.quit {
-            terminal.draw(|f| ui::draw(f, &mut app))?;
-            while let Ok(m) = app.rx.try_recv() {
-                app.handle_msg(m);
-            }
-            if event::poll(Duration::from_millis(50))? {
-                if let TermEvent::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press {
-                        app.handle_key(k);
+            app.tick();
+            terminal.draw(|f| draw::draw(f, &mut app))?;
+            if event::poll(Duration::from_millis(60))? {
+                // Take everything that is queued before drawing again (mouse moves come in bursts).
+                loop {
+                    app.event(event::read()?);
+                    if app.quit || !event::poll(Duration::ZERO)? {
+                        break;
                     }
                 }
             }
         }
         Ok(())
     })();
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
+    save_settings(&app.s.settings);
     res
 }
 
-impl App {
-    fn new(target: Option<PathBuf>, donor: Option<PathBuf>) -> Self {
-        let (tx, rx) = channel();
-        App {
-            tools: None,
-            focus: 0,
-            target: target.map(|p| p.display().to_string()).unwrap_or_default(),
-            donor: donor.map(|p| p.display().to_string()).unwrap_or_default(),
-            output: String::new(),
-            lang: String::new(),
-            dub_track: String::new(),
-            codec: 0,
-            nudge: "0".into(),
-            default: false,
-            linear: false,
-            fill: true,
-            threshold: "40".into(),
-            target_info: None,
-            donor_info: None,
-            phase: Phase::Idle,
-            stage: String::new(),
-            fraction: 0.0,
-            live: vec![],
-            verify_live: vec![],
-            analysis: None,
-            plan: None,
-            result: None,
-            log: vec![],
-            popup: None,
-            chart: ChartMode::Residual,
-            cancel: Arc::new(AtomicBool::new(false)),
-            quit_when_idle: false,
-            quit: false,
-            tx,
-            rx,
+fn settings_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("driftless").join("tui.json"))
+}
+
+fn load_settings() -> Settings {
+    settings_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(s: &Settings) {
+    if let (Some(p), Ok(json)) = (settings_path(), serde_json::to_vec_pretty(s)) {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        let _ = std::fs::write(p, json);
     }
 }
 
 impl App {
-    pub fn field(&self) -> Field {
-        FIELDS[self.focus]
-    }
-
-    pub fn codec_name(&self) -> &'static str {
-        CODECS[self.codec]
-    }
-
-    fn log(&mut self, kind: LogKind, s: String) {
-        self.log.push((kind, s));
-        if self.log.len() > 500 {
-            self.log.drain(..100);
+    pub fn new(tools: Result<Tools, String>, settings: Settings) -> Self {
+        App {
+            s: Session::new(tools, settings, Arc::new(|| {})),
+            rows: vec![],
+            cursor: 0,
+            cursor_item: None,
+            scroll: 0,
+            follow: true,
+            playhead: 0.0,
+            view: (0.0, 0.0),
+            nudge_segment: false,
+            expanded: vec![],
+            more_options: false,
+            show_checks: false,
+            popup: None,
+            edit: None,
+            levels: Levels::default(),
+            hits: vec![],
+            plot: Rect::default(),
+            toast: None,
+            drag: None,
+            quit_when_idle: false,
+            quit: false,
         }
     }
 
-    fn busy(&self) -> bool {
-        self.phase != Phase::Idle
+    fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
     }
 
-    fn text_mut(&mut self, f: Field) -> Option<&mut String> {
-        Some(match f {
-            Field::Target => &mut self.target,
-            Field::Donor => &mut self.donor,
-            Field::Output => &mut self.output,
-            Field::Lang => &mut self.lang,
-            Field::DubTrack => &mut self.dub_track,
-            Field::Nudge => &mut self.nudge,
-            Field::Threshold => &mut self.threshold,
-            _ => return None,
-        })
+    /// Worker messages and background levels; quit once a cancelled job has ended.
+    fn tick(&mut self) {
+        for u in self.s.pump() {
+            match u {
+                Update::TargetProbed => {
+                    let d = self.s.duration();
+                    self.view = (0.0, d);
+                    self.playhead = self.playhead.min(d);
+                    self.levels = Levels::default();
+                }
+                Update::AnalysisDone => self.load_levels(),
+                Update::Failed { cancelled: false } => self.popup = Some(Popup::Log),
+                _ => {}
+            }
+        }
+        if let Some(rx) = &self.levels.rx {
+            while let Ok((who, v, dur)) = rx.try_recv() {
+                match who {
+                    None => self.levels.target = Some(v),
+                    Some(i) => {
+                        self.levels.donors.retain(|d| d.0 != i);
+                        self.levels.donors.push((i, v, dur));
+                    }
+                }
+            }
+        }
+        if self.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(4)) {
+            self.toast = None;
+        }
+        if self.quit_when_idle && !self.s.busy() {
+            self.quit = true;
+        }
     }
 
-    /// Probe a path field in the background.
-    fn probe(&mut self, f: Field) {
-        let path = PathBuf::from(if f == Field::Target { self.target.trim() } else { self.donor.trim() });
-        if f == Field::Target {
-            self.target_info = None
+    /// The target's and every analyzed donor's level, from the analysis cache.
+    fn load_levels(&mut self) {
+        let (Ok(tools), Some(t)) = (self.s.tools.clone(), self.s.target_info().cloned()) else { return };
+        let track = self.s.plan_ok().and_then(|p| p.donors.first()).map(|d| d.target_ref_track).unwrap_or(0);
+        let jobs: Vec<(usize, driftless_core::MediaInfo, usize)> = self
+            .s
+            .active_donors()
+            .into_iter()
+            .filter_map(|i| {
+                let d = &self.s.donors[i];
+                Some((i, d.src.ok()?.clone(), d.analysis.as_ref()?.dub.track))
+            })
+            .collect();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            if let Some((v, dur)) = session::level(&tools, &t, track, LEVEL_POINTS) {
+                let _ = tx.send((None, v, dur));
+            }
+            for (i, d, k) in jobs {
+                if let Some((v, dur)) = session::level(&tools, &d, k, LEVEL_POINTS) {
+                    if tx.send((Some(i), v, dur)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        self.levels = Levels { rx: Some(rx), ..Levels::default() };
+    }
+
+    // ---- state helpers ---------------------------------------------------------------------
+
+    pub fn reachable(&self, step: Step) -> bool {
+        match step {
+            Step::Sources => true,
+            Step::Analysis => self.s.donors.iter().any(|d| d.analysis.is_some()),
+            Step::Output => self.s.plan_ok().is_some(),
+        }
+    }
+
+    fn go(&mut self, step: Step) {
+        if self.s.busy() && step != self.s.step {
+            self.toast("busy: Esc cancels the running job");
+        } else if self.reachable(step) {
+            self.s.step = step;
+            self.cursor = 0;
+            self.cursor_item = None;
+            self.scroll = 0;
+            self.edit = None;
         } else {
-            self.donor_info = None
+            self.toast(match step {
+                Step::Analysis => "analyze first (F5)",
+                _ => "needs a valid plan: analyze first",
+            });
         }
-        self.analysis = None;
-        self.plan = None;
-        self.result = None;
-        if path.as_os_str().is_empty() {
-            return;
-        }
-        let Some(tools) = self.tools.clone() else { return };
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let r = probe(&tools, &path).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Probed(f, r));
-        });
     }
 
-    fn plan_options(&self) -> Result<PlanOptions, String> {
-        let nudge: f64 = self.nudge.trim().parse().map_err(|_| "nudge must be a number (ms)".to_string())?;
-        let dub_track = match self.dub_track.trim() {
-            "" | "auto" => None,
-            s => Some(s.parse().map_err(|_| "dub track must be a number".to_string())?),
-        };
-        let language = Some(self.lang.trim()).filter(|s| !s.is_empty()).map(String::from);
-        let names = vec![(Kind::Audio, ALL_TRACKS, TrackNames { language, title: None })];
-        Ok(PlanOptions {
-            output: Some(self.output.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
-            donors: vec![DonorOptions {
-                audio: dub_track.map(|t| vec![t]),
-                subs: vec![],
-                names,
-                nudge: nudge / 1000.0,
-                segment_nudges: vec![],
-                linear: self.linear,
-            }],
-            codec: Codec::parse(self.codec_name()),
-            default_audio: if self.default { DefaultAudio::FirstAdded } else { DefaultAudio::Keep },
-            no_fill: !self.fill,
-            mkvmerge_available: self.tools.as_ref().is_some_and(|t| t.mkvmerge.is_some()),
-            ..PlanOptions::default()
-        })
+    /// Analyzed donors in the plan, in order (the strip and the drift viewer cycle through them).
+    pub fn analyzed_donors(&self) -> Vec<usize> {
+        self.s.active_donors().into_iter().filter(|&i| self.s.donors[i].analysis.is_some()).collect()
     }
 
-    /// Rebuild the plan from the analysis and the current options (cheap; on every edit).
-    fn replan(&mut self) {
-        let (Some(a), Some(Ok(t)), Some(Ok(d))) = (&self.analysis, &self.target_info, &self.donor_info) else {
-            return;
-        };
-        self.plan = Some(self.plan_options().and_then(|o| Plan::build(t, &[(a, d)], &o).map_err(|e| format!("{e:#}"))));
-        self.result = None;
+    /// The donor the strip's nudge and the drift viewer work on, and the segment when the nudge
+    /// applies to the one at the playhead.
+    pub fn nudge_focus(&self) -> Option<(usize, Option<usize>)> {
+        let ds = self.analyzed_donors();
+        let i = if ds.contains(&self.s.focus_donor) { self.s.focus_donor } else { *ds.first()? };
+        let seg = if self.nudge_segment { self.s.donors[i].segment_at(self.playhead) } else { None };
+        Some((i, seg))
     }
 
-    fn start_analysis(&mut self) {
-        if self.busy() {
+    fn set_playhead(&mut self, t: f64) {
+        let d = self.s.duration();
+        self.playhead = t.clamp(0.0, d.max(0.0));
+        // Keep it in view.
+        let span = self.view.1 - self.view.0;
+        if span > 0.0 && (self.playhead < self.view.0 || self.playhead > self.view.1) {
+            let a = (self.playhead - span / 2.0).clamp(0.0, (d - span).max(0.0));
+            self.view = (a, a + span);
+        }
+    }
+
+    fn zoom(&mut self, factor: f64, around: f64) {
+        let d = self.s.duration();
+        if d <= 0.0 {
             return;
         }
-        let (Some(tools), Some(Ok(t)), Some(Ok(d))) = (self.tools.clone(), &self.target_info, &self.donor_info) else {
-            self.log(LogKind::Warn, "Pick a target and a donor first (both must probe without error).".into());
+        let span = ((self.view.1 - self.view.0) * factor).clamp(20.0, d);
+        let rel = if self.view.1 > self.view.0 { (around - self.view.0) / (self.view.1 - self.view.0) } else { 0.5 };
+        let a = (around - rel * span).clamp(0.0, d - span);
+        self.view = (a, a + span);
+    }
+
+    fn checks_times(&self) -> Vec<f64> {
+        let mut v: Vec<f64> = self.s.checks().iter().filter_map(|c| c.time).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    }
+
+    fn nudge(&mut self, target: Option<(usize, Option<usize>)>, ms: Option<f64>) {
+        let Some((i, seg)) = target else {
+            self.toast("nothing to nudge: analyze first");
             return;
         };
-        let (t, d) = (t.clone(), d.clone());
-        let opts = match self.plan_options() {
-            Ok(o) => AnalyzeOptions {
-                dub_track: o.donors.first().and_then(|d| d.audio.as_ref()).and_then(|a| a.first().copied()),
-                ..AnalyzeOptions::default()
-            },
-            Err(e) => return self.log(LogKind::Warn, e),
+        if self.s.busy() {
+            return;
+        }
+        let d = &mut self.s.donors[i];
+        match ms {
+            Some(ms) => d.nudge(seg, ms),
+            None => d.reset_nudge(seg),
+        }
+        let now = d.nudge_of(seg);
+        let what = match seg {
+            Some(k) => format!("D{} segment {}", i + 1, k + 1),
+            None => format!("D{}", i + 1),
         };
-        self.phase = Phase::Analyzing;
-        self.live.clear();
-        self.verify_live.clear();
-        self.analysis = None;
-        self.plan = None;
-        self.result = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let p = ChanProgress { tx: self.tx.clone(), cancel: self.cancel.clone() };
-        std::thread::spawn(move || {
-            let msg = match analyze::analyze(&tools, &t, &d, &opts, &p) {
-                Ok(a) => Msg::Analyzed(Box::new(a)),
-                Err(e) => Msg::Failed(format!("{e:#}")),
-            };
-            let _ = p.tx.send(msg);
-        });
+        self.s.replan();
+        self.toast(format!("nudge {what}: {now:+.0} ms"));
+    }
+
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.s.busy() {
+            self.toast("busy: files can be added when the job is done");
+            return;
+        }
+        let n = paths.len();
+        for p in paths {
+            if !p.exists() {
+                self.toast(format!("not found: {}", p.display()));
+                continue;
+            }
+            self.s.add_files(vec![p]);
+        }
+        if n > 0 {
+            self.go(Step::Sources);
+        }
+    }
+
+    fn open_picker(&mut self, purpose: Purpose) {
+        let start = match purpose {
+            Purpose::OutputFolder => self.s.plan_ok().and_then(|p| p.output.parent().map(|d| d.to_path_buf())),
+            _ => self.s.settings.last_dir.clone(),
+        }
+        .filter(|d| d.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+        self.popup = Some(Popup::Picker(Picker::new(purpose, start)));
     }
 
     fn ask_mux(&mut self) {
-        if self.busy() {
+        if self.s.busy() {
             return;
         }
-        match &self.plan {
-            Some(Ok(p)) => self.popup = Some(Popup::Confirm { overwrite: p.output.exists() }),
-            Some(Err(e)) => {
-                let e = e.clone();
-                self.log(LogKind::Warn, format!("plan is invalid: {e}"))
-            }
-            None => self.log(LogKind::Warn, "Analyze first (F5).".into()),
+        if self.s.plan_ok().is_none() {
+            self.toast("nothing to mux: analyze first (F5)");
+        } else if self.s.output_exists() {
+            self.popup = Some(Popup::Confirm);
+        } else {
+            self.s.start_mux(false);
         }
     }
 
-    fn start_mux(&mut self, force: bool) {
-        let (Some(tools), Some(Ok(plan)), Some(Ok(t)), Some(Ok(d))) =
-            (self.tools.clone(), &self.plan, &self.target_info, &self.donor_info)
-        else {
-            return;
-        };
-        let threshold_ms = self.threshold.trim().parse().unwrap_or(40.0);
-        let (plan, t, d) = (plan.clone(), t.clone(), d.clone());
-        let opts = MuxOptions { threshold_ms, force, ..MuxOptions::default() };
-        self.phase = Phase::Muxing;
-        self.verify_live.clear();
-        self.result = None;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let p = ChanProgress { tx: self.tx.clone(), cancel: self.cancel.clone() };
-        std::thread::spawn(move || {
-            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, std::slice::from_ref(&d), &opts, &p) {
-                Ok(r) => Msg::Muxed(Box::new(r)),
-                Err(e) => Msg::Failed(format!("{e:#}")),
-            };
-            let _ = p.tx.send(msg);
-        });
-    }
-
-    fn handle_msg(&mut self, m: Msg) {
-        match m {
-            Msg::Event(Event::Stage(s)) => {
-                self.log(LogKind::Normal, format!("• {s}"));
-                self.stage = s;
-                self.fraction = 0.0;
-            }
-            Msg::Event(Event::Fraction(f)) => self.fraction = f,
-            Msg::Event(Event::Info(s)) => self.log(LogKind::Dim, format!("  {s}")),
-            Msg::Event(Event::Probe(p)) => {
-                if self.phase == Phase::Muxing {
-                    self.verify_live.push(p)
-                } else {
-                    self.live.push(p)
-                }
-            }
-            Msg::Probed(f, r) => {
-                let name = if f == Field::Target { "target" } else { "donor" };
-                match &r {
-                    Ok(m) => self.log(LogKind::Dim, format!("{name}: {}", driftless_core::report::media_line(m))),
-                    Err(e) => self.log(LogKind::Bad, format!("{name}: {e}")),
-                }
-                // Ignore results for a path that has changed since.
-                let current = if f == Field::Target { &self.target } else { &self.donor };
-                if r.as_ref().is_ok_and(|m| m.path.as_path() != std::path::Path::new(current.trim())) {
-                    return;
-                }
-                if f == Field::Target { self.target_info = Some(r) } else { self.donor_info = Some(r) }
-            }
-            Msg::Analyzed(a) => {
-                self.phase = Phase::Idle;
-                self.stage = "analysis done".into();
-                self.fraction = 1.0;
-                for l in driftless_core::report::analysis_lines(&a) {
-                    let kind = if l.starts_with("warning") { LogKind::Warn } else { LogKind::Normal };
-                    self.log(kind, l);
-                }
-                self.analysis = Some(*a);
-                self.replan();
-                if let Some(Err(e)) = &self.plan {
-                    let e = e.clone();
-                    self.log(LogKind::Warn, format!("plan: {e}"));
-                } else {
-                    self.log(LogKind::Good, "Analysis done. Adjust options if needed, then F6 to mux.".into());
-                }
-                self.done_job();
-            }
-            Msg::Muxed(r) => {
-                self.phase = Phase::Idle;
-                self.fraction = 1.0;
-                for l in driftless_core::report::verification_lines(&r.verification) {
-                    let kind = if l.contains("FAIL") { LogKind::Bad } else { LogKind::Normal };
-                    self.log(kind, l);
-                }
-                match (&r.file, r.pass) {
-                    (Some(f), true) => self.log(LogKind::Good, format!("PASS  wrote {}", f.display())),
-                    (Some(f), false) => self.log(LogKind::Bad, format!("FAIL  kept {}", f.display())),
-                    (None, _) => self.log(LogKind::Bad, "FAIL  verification failed; output removed".into()),
-                }
-                self.stage = if r.pass { "done: verified".into() } else { "done: verification failed".into() };
-                self.result = Some(*r);
-                self.done_job();
-            }
-            Msg::Failed(e) => {
-                self.phase = Phase::Idle;
-                self.stage = if e == "cancelled" { "cancelled".into() } else { "failed".into() };
-                self.log(if e == "cancelled" { LogKind::Warn } else { LogKind::Bad }, e);
-                self.done_job();
-            }
-        }
-    }
-
-    fn done_job(&mut self) {
-        if self.quit_when_idle {
-            self.quit = true;
+    fn start_analysis(&mut self) {
+        if self.s.can_analyze() {
+            self.s.start_analysis();
+            self.go(Step::Sources);
+        } else if self.s.busy() {
+            self.toast("busy");
+        } else {
+            self.toast("needs a target and a donor with a ticked track");
         }
     }
 
     fn request_quit(&mut self) {
-        if self.busy() {
-            self.cancel.store(true, Ordering::Relaxed);
+        if self.s.busy() {
+            self.s.cancel();
             self.quit_when_idle = true;
-            self.log(LogKind::Warn, "cancelling, then quitting...".into());
         } else {
             self.quit = true;
         }
     }
 
-    fn handle_key(&mut self, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(k.code, KeyCode::Char('q') | KeyCode::Char('c')) {
-            return self.request_quit();
-        }
-        if let Some(popup) = self.popup.take() {
-            return self.handle_popup_key(popup, k);
-        }
-        match k.code {
-            KeyCode::F(1) => self.popup = Some(Popup::Help),
-            KeyCode::F(5) => self.start_analysis(),
-            KeyCode::F(6) => self.ask_mux(),
-            KeyCode::F(3) => {
-                self.chart = if self.chart == ChartMode::Residual { ChartMode::Offset } else { ChartMode::Residual }
-            }
-            KeyCode::F(2) => self.open_picker(),
-            KeyCode::Esc => {
-                if self.busy() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.log(LogKind::Warn, "cancelling...".into());
-                }
-            }
-            KeyCode::Tab | KeyCode::Down => self.move_focus(1),
-            KeyCode::BackTab | KeyCode::Up => self.move_focus(FIELDS.len() - 1),
-            _ => self.edit_field(k, ctrl),
-        }
+    // ---- items -----------------------------------------------------------------------------
+
+    fn nav(&self) -> Vec<(usize, Item)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| row.sels.iter().filter(|s| s.nav).map(move |s| (r, s.item.clone())))
+            .collect()
     }
 
-    fn move_focus(&mut self, by: usize) {
-        let left = self.field();
-        self.focus = (self.focus + by) % FIELDS.len();
-        self.commit(left);
+    pub fn current(&self) -> Option<Item> {
+        self.nav().get(self.cursor).map(|x| x.1.clone())
     }
 
-    /// A field lost focus or was confirmed: probe paths, re-plan options.
-    fn commit(&mut self, f: Field) {
-        match f {
-            Field::Target => {
-                if self.target_info.as_ref().and_then(|r| r.as_ref().ok()).map(|m| m.path.clone())
-                    != Some(PathBuf::from(self.target.trim()))
-                {
-                    self.probe(Field::Target);
-                }
+    /// After the rows were rebuilt: keep the cursor on the same item when it still exists.
+    pub fn settle_cursor(&mut self) {
+        let nav = self.nav();
+        if let Some(it) = &self.cursor_item {
+            if let Some(k) = nav.iter().position(|x| &x.1 == it) {
+                self.cursor = k;
             }
-            Field::Donor => {
-                if self.donor_info.as_ref().and_then(|r| r.as_ref().ok()).map(|m| m.path.clone())
-                    != Some(PathBuf::from(self.donor.trim()))
-                {
-                    self.probe(Field::Donor);
-                }
-            }
-            _ => self.replan(),
         }
+        self.cursor = self.cursor.min(nav.len().saturating_sub(1));
+        self.cursor_item = nav.get(self.cursor).map(|x| x.1.clone());
     }
 
-    fn edit_field(&mut self, k: KeyEvent, ctrl: bool) {
-        let f = self.field();
-        match (f, k.code) {
-            (Field::Codec, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right) => {
-                self.codec = (self.codec + 1) % CODECS.len();
-                self.replan();
+    fn move_cursor(&mut self, by: isize) {
+        let n = self.nav().len();
+        if n == 0 {
+            return;
+        }
+        self.cursor = (self.cursor as isize + by).clamp(0, n as isize - 1) as usize;
+        self.cursor_item = self.nav().get(self.cursor).map(|x| x.1.clone());
+        self.strip_follows_cursor();
+    }
+
+    /// A nudge row under the cursor points the strip (whose nudge `- + 0` change) at it: that
+    /// donor, and for a segment row that segment (the playhead moves into it).
+    fn strip_follows_cursor(&mut self) {
+        match self.cursor_item.clone() {
+            Some(Item::Nudge(i, None)) => {
+                self.s.focus_donor = i;
+                self.nudge_segment = false;
             }
-            (Field::Codec, KeyCode::Left) => {
-                self.codec = (self.codec + CODECS.len() - 1) % CODECS.len();
-                self.replan();
-            }
-            (Field::Default, KeyCode::Enter | KeyCode::Char(' ')) => {
-                self.default = !self.default;
-                self.replan();
-            }
-            (Field::Linear, KeyCode::Enter | KeyCode::Char(' ')) => {
-                self.linear = !self.linear;
-                self.replan();
-            }
-            (Field::Fill, KeyCode::Enter | KeyCode::Char(' ')) => {
-                self.fill = !self.fill;
-                self.replan();
-            }
-            (Field::Target | Field::Donor | Field::Output, KeyCode::Enter)
-                if self.text_mut(f).is_some_and(|s| s.trim().is_empty()) =>
-            {
-                self.open_picker()
-            }
-            (_, KeyCode::Enter) => self.commit(f),
-            (_, KeyCode::Backspace) => {
-                if let Some(s) = self.text_mut(f) {
-                    s.pop();
-                }
-            }
-            (_, KeyCode::Char('u')) if ctrl => {
-                if let Some(s) = self.text_mut(f) {
-                    s.clear();
-                }
-            }
-            (_, KeyCode::Char(c)) if !ctrl => {
-                if let Some(s) = self.text_mut(f) {
-                    s.push(c);
+            Some(Item::Nudge(i, Some(k))) => {
+                self.s.focus_donor = i;
+                self.nudge_segment = true;
+                let seg = self.s.donors.get(i).and_then(|d| d.analysis.as_ref()).and_then(|a| a.segments.get(k));
+                if let Some(sg) = seg.map(|s| (s.start, s.end)) {
+                    if self.playhead < sg.0 || self.playhead >= sg.1 {
+                        self.set_playhead(sg.0);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn open_picker(&mut self) {
-        let f = match self.field() {
-            f @ (Field::Target | Field::Donor | Field::Output) => f,
-            _ => Field::Target,
-        };
-        let current = match f {
-            Field::Target => self.target.clone(),
-            Field::Donor => self.donor.clone(),
-            _ => self.output.clone(),
-        };
-        let start = PathBuf::from(current.trim());
-        let start = if start.is_dir() {
-            start
-        } else {
-            start
-                .parent()
-                .filter(|p| p.is_dir())
-                .map(|p| p.to_path_buf())
-                .or_else(|| PathBuf::from(self.target.trim()).parent().filter(|p| p.is_dir()).map(|p| p.to_path_buf()))
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        };
-        self.popup = Some(Popup::Picker(Picker::new(f, start)));
+    /// Enter (and clicks) on an item.
+    fn activate(&mut self, it: Item) {
+        let busy = self.s.busy();
+        match it {
+            Item::File(_) => self.toast("Del removes this file"),
+            Item::Track(..)
+            | Item::Linear(_)
+            | Item::Fill
+            | Item::Strict
+            | Item::DropChapters
+            | Item::DropAttachments => self.toggle(it),
+            Item::AddFile => {
+                if !busy {
+                    self.open_picker(if self.s.target.is_none() { Purpose::Target } else { Purpose::Donor })
+                }
+            }
+            Item::Act(a) => self.act(a),
+            Item::Nudge(i, seg) if !busy => {
+                let v = self.s.donors.get(i).map(|d| d.nudge_of(seg)).unwrap_or(0.0);
+                self.edit = Some(Edit { target: EditTarget::Nudge(i, seg), buf: format!("{v:.0}") });
+            }
+            Item::Segments(i) => {
+                if let Some(k) = self.expanded.iter().position(|&x| x == i) {
+                    self.expanded.remove(k);
+                } else {
+                    self.expanded.push(i);
+                }
+            }
+            Item::Check(n) => {
+                if let Some(c) = self.s.checks().get(n) {
+                    if let (Some(t), Some(start)) = (c.time, c.start()) {
+                        let d = self.s.duration();
+                        self.view = ((t - 90.0).max(0.0), (t + 90.0).min(d));
+                        self.set_playhead(start);
+                        self.s.focus_donor = c.donor;
+                    }
+                }
+            }
+            Item::OutFile if !busy => {
+                let cur = self.s.output.clone();
+                let shown = if cur.trim().is_empty() {
+                    self.s.plan_ok().map(|p| p.output.display().to_string()).unwrap_or_default()
+                } else {
+                    cur
+                };
+                self.edit = Some(Edit { target: EditTarget::Output, buf: shown });
+            }
+            Item::OutTrack(d, kind, k) if !busy => self.edit_title(d, kind, k),
+            Item::Codec | Item::Muxer | Item::More | Item::AllChecks => self.toggle(it),
+            Item::Threshold if !busy => {
+                let buf = format!("{:.0}", self.s.settings.threshold_ms);
+                self.edit = Some(Edit { target: EditTarget::Threshold, buf });
+            }
+            _ => {}
+        }
     }
 
-    fn handle_popup_key(&mut self, popup: Popup, k: KeyEvent) {
-        match popup {
-            Popup::Help => {}
-            Popup::Confirm { overwrite } => match k.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.start_mux(overwrite),
-                _ => self.log(LogKind::Dim, "mux not started".into()),
+    /// Space on an item.
+    fn toggle(&mut self, it: Item) {
+        if self.s.busy() && !matches!(it, Item::Segments(_) | Item::More | Item::AllChecks | Item::Check(_)) {
+            return;
+        }
+        let mut replan = true;
+        match it {
+            Item::Track(src, kind, k) => {
+                let v = match (src, kind) {
+                    (None, Kind::Audio) => self.s.target_audio.get_mut(k),
+                    (None, Kind::Subtitle) => self.s.target_subs.get_mut(k),
+                    (Some(i), Kind::Audio) => self.s.donors.get_mut(i).and_then(|d| d.audio.get_mut(k)),
+                    (Some(i), Kind::Subtitle) => self.s.donors.get_mut(i).and_then(|d| d.subs.get_mut(k)),
+                };
+                if let Some(v) = v {
+                    *v = !*v;
+                }
+            }
+            Item::Linear(i) => {
+                if let Some(d) = self.s.donors.get_mut(i) {
+                    d.linear = !d.linear;
+                }
+            }
+            Item::Fill => self.s.settings.fill = !self.s.settings.fill,
+            Item::Strict => self.s.settings.strict_interleave = !self.s.settings.strict_interleave,
+            Item::DropChapters => self.s.drop_chapters = !self.s.drop_chapters,
+            Item::DropAttachments => self.s.drop_attachments = !self.s.drop_attachments,
+            Item::Codec => self.s.settings.codec = (self.s.settings.codec + 1) % session::CODECS.len(),
+            Item::Muxer => self.s.settings.muxer = (self.s.settings.muxer + 1) % session::MUXERS.len(),
+            Item::OutTrack(d, Kind::Audio, k) => {
+                self.s.default_audio = match d {
+                    None => DefaultPick::Target(k),
+                    Some(i) => DefaultPick::Donor(i, k),
+                };
+            }
+            Item::More => {
+                self.more_options = !self.more_options;
+                replan = false;
+            }
+            Item::AllChecks => {
+                self.show_checks = !self.show_checks;
+                replan = false;
+            }
+            other => {
+                replan = false;
+                self.activate_plain(other);
+            }
+        }
+        if replan {
+            self.s.replan();
+        }
+    }
+
+    /// Items whose Space does what Enter does.
+    fn activate_plain(&mut self, it: Item) {
+        match it {
+            Item::Segments(_) | Item::Check(_) | Item::Act(_) | Item::AddFile | Item::File(_) => self.activate(it),
+            _ => {}
+        }
+    }
+
+    fn act(&mut self, a: Act) {
+        match a {
+            Act::Analyze => self.start_analysis(),
+            Act::Cancel => self.s.cancel(),
+            Act::Back => match self.s.step {
+                Step::Output => self.go(Step::Analysis),
+                _ => self.go(Step::Sources),
             },
+            Act::Next => match self.s.step {
+                Step::Sources => self.go(Step::Analysis),
+                _ => self.go(Step::Output),
+            },
+            Act::Mux => self.ask_mux(),
+            Act::OpenFolder => {
+                if let Some(f) = self.s.result.as_ref().and_then(|r| r.file.clone()) {
+                    open_folder(&f);
+                    self.toast(format!("opened {}", f.parent().unwrap_or(&f).display()));
+                }
+            }
+            Act::NextFilm => {
+                self.s.reset();
+                self.levels = Levels::default();
+                self.go(Step::Sources);
+            }
+            Act::ChooseFolder => self.open_picker(Purpose::OutputFolder),
+        }
+    }
+
+    fn edit_title(&mut self, donor: Option<usize>, kind: Kind, track: usize) {
+        let names = match donor {
+            None => &self.s.target_names,
+            Some(i) => &self.s.donors[i].names,
+        };
+        let cur = names.iter().find(|n| n.0 == kind && n.1 == track).and_then(|n| n.2.title.clone());
+        let shown = cur.or_else(|| panel::planned_title(&self.s, donor, kind, track)).unwrap_or_default();
+        self.edit = Some(Edit { target: EditTarget::Title(donor, kind, track), buf: shown });
+    }
+
+    fn names_mut(&mut self, donor: Option<usize>, kind: Kind, track: usize) -> &mut driftless_core::plan::TrackNames {
+        let names = match donor {
+            None => &mut self.s.target_names,
+            Some(i) => &mut self.s.donors[i].names,
+        };
+        let pos = match names.iter().position(|n| n.0 == kind && n.1 == track) {
+            Some(p) => p,
+            None => {
+                names.push((kind, track, Default::default()));
+                names.len() - 1
+            }
+        };
+        &mut names[pos].2
+    }
+
+    fn commit_edit(&mut self, e: Edit) {
+        let v = e.buf.trim().to_string();
+        match e.target {
+            EditTarget::Output => self.s.output = v,
+            EditTarget::Nudge(i, seg) => match v.replace(',', ".").trim_end_matches("ms").trim().parse::<f64>() {
+                Ok(ms) if ms.abs() <= 5000.0 => {
+                    if let Some(d) = self.s.donors.get_mut(i) {
+                        let now = d.nudge_of(seg);
+                        d.nudge(seg, ms - now);
+                    }
+                }
+                _ => return self.toast("a nudge is a number of ms, -5000 to 5000"),
+            },
+            EditTarget::Threshold => match v.trim_end_matches("ms").trim().parse::<f64>() {
+                Ok(ms) if (5.0..=500.0).contains(&ms) => self.s.settings.threshold_ms = ms,
+                _ => return self.toast("the threshold is 5 to 500 ms"),
+            },
+            EditTarget::Title(d, kind, k) => self.names_mut(d, kind, k).title = Some(v),
+        }
+        self.s.replan();
+    }
+
+    // ---- input -----------------------------------------------------------------------------
+
+    fn event(&mut self, e: TermEvent) {
+        match e {
+            TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
+            TermEvent::Mouse(m) => self.mouse(m),
+            TermEvent::Paste(s) => self.paste(&s),
+            _ => {}
+        }
+    }
+
+    fn paste(&mut self, s: &str) {
+        if let Some(e) = &mut self.edit {
+            e.buf.push_str(s.lines().next().unwrap_or("").trim_matches(['"', '\'']));
+            return;
+        }
+        if let Some(Popup::Lang { filter, sel, .. }) = &mut self.popup {
+            filter.push_str(s.trim());
+            *sel = 0;
+            return;
+        }
+        if self.popup.is_none() {
+            // Dropped or pasted files.
+            self.add_paths(parse_paths(s));
+        }
+    }
+
+    pub fn key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(k.code, KeyCode::Char('q') | KeyCode::Char('c')) {
+            return self.request_quit();
+        }
+        if self.edit.is_some() {
+            return self.edit_key(k, ctrl);
+        }
+        if self.popup.is_some() {
+            return self.popup_key(k);
+        }
+        self.follow = true;
+        let item = self.current();
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        match k.code {
+            KeyCode::F(1) | KeyCode::Char('?') => self.popup = Some(Popup::Help),
+            KeyCode::F(2) => self.go(Step::Sources),
+            KeyCode::F(3) => self.go(Step::Analysis),
+            KeyCode::F(4) => self.go(Step::Output),
+            KeyCode::F(5) => self.start_analysis(),
+            KeyCode::F(6) => self.ask_mux(),
+            KeyCode::F(8) | KeyCode::Char('L') => self.popup = Some(Popup::Log),
+            KeyCode::Esc => {
+                if self.s.busy() {
+                    self.s.cancel();
+                }
+            }
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_cursor(1),
+            KeyCode::PageUp => self.move_cursor(-10),
+            KeyCode::PageDown => self.move_cursor(10),
+            KeyCode::Home => self.move_cursor(-10_000),
+            KeyCode::End => self.move_cursor(10_000),
+            KeyCode::Enter => {
+                if let Some(it) = item {
+                    self.activate(it)
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(it) = item {
+                    self.toggle(it)
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace => match item {
+                Some(Item::File(None)) if !self.s.busy() => {
+                    self.s.remove_target();
+                    self.levels = Levels::default();
+                }
+                Some(Item::File(Some(i))) if !self.s.busy() => self.s.remove_donor(i),
+                _ => {}
+            },
+            KeyCode::Char('a') => {
+                if !self.s.busy() {
+                    self.open_picker(if self.s.target.is_none() { Purpose::Target } else { Purpose::Donor })
+                }
+            }
+            KeyCode::Char('m') => match item {
+                Some(Item::Track(src, Kind::Audio, k)) if !self.s.busy() => match src {
+                    None => {
+                        let pinned = self.s.target_ref == Some(k);
+                        self.s.set_target_ref(if pinned { None } else { Some(k) });
+                        self.levels = Levels::default();
+                    }
+                    Some(i) => {
+                        let pinned = self.s.donors[i].ref_track == Some(k);
+                        self.s.set_donor_ref(i, if pinned { None } else { Some(k) });
+                    }
+                },
+                _ => self.toast("m works on an audio track row: it picks the track the analysis uses"),
+            },
+            KeyCode::Char('l') => match item {
+                Some(Item::OutTrack(d, kind, k)) if !self.s.busy() => {
+                    self.popup = Some(Popup::Lang { donor: d, kind, track: k, filter: String::new(), sel: 0 })
+                }
+                _ => self.toast("l works on a track row of the output"),
+            },
+            KeyCode::Char('t') => match item {
+                Some(Item::OutTrack(d, kind, k)) if !self.s.busy() => self.edit_title(d, kind, k),
+                _ => self.toast("t works on a track row of the output"),
+            },
+            KeyCode::Char('o') if self.s.step == Step::Output => self.toggle(Item::More),
+            KeyCode::Char('c') if self.s.step == Step::Output && self.s.result.is_some() => {
+                self.toggle(Item::AllChecks)
+            }
+            // Playhead.
+            KeyCode::Left => self.set_playhead(self.playhead - if shift { 1.0 } else { 5.0 }),
+            KeyCode::Right => self.set_playhead(self.playhead + if shift { 1.0 } else { 5.0 }),
+            KeyCode::Char(',') => self.set_playhead(self.playhead - 1.0),
+            KeyCode::Char('.') => self.set_playhead(self.playhead + 1.0),
+            KeyCode::Char('[') => {
+                let t = self.checks_times().into_iter().rev().find(|&t| t < self.playhead - 1.0);
+                match t {
+                    Some(t) => self.set_playhead(t),
+                    None => self.toast("no earlier spot to check"),
+                }
+            }
+            KeyCode::Char(']') => {
+                let t = self.checks_times().into_iter().find(|&t| t > self.playhead + 1.0);
+                match t {
+                    Some(t) => self.set_playhead(t),
+                    None => self.toast("no later spot to check"),
+                }
+            }
+            KeyCode::Char('z') => self.zoom(0.5, self.playhead),
+            KeyCode::Char('x') => self.zoom(2.0, self.playhead),
+            KeyCode::Char('w') => self.view = (0.0, self.s.duration()),
+            // Nudge what the strip shows: its donor, whole or the segment at the playhead.
+            KeyCode::Char('-') | KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char('0') => {
+                let ms = match k.code {
+                    KeyCode::Char('-') => Some(-10.0),
+                    KeyCode::Char('0') => None,
+                    _ => Some(10.0),
+                };
+                match item {
+                    Some(Item::Threshold) if !self.s.busy() => {
+                        let t = &mut self.s.settings.threshold_ms;
+                        *t = match ms {
+                            Some(d) => (*t + d / 2.0).clamp(5.0, 500.0),
+                            None => 40.0,
+                        };
+                    }
+                    _ => self.nudge(self.nudge_focus(), ms),
+                }
+            }
+            KeyCode::Char('s') => {
+                self.nudge_segment = !self.nudge_segment;
+                self.toast(if self.nudge_segment {
+                    "the nudge works on the segment at the playhead"
+                } else {
+                    "the nudge works on the whole dub"
+                });
+            }
+            KeyCode::Char('d') => {
+                let ds = self.analyzed_donors();
+                if let Some(k) = ds.iter().position(|&i| i == self.s.focus_donor) {
+                    self.s.focus_donor = ds[(k + 1) % ds.len()];
+                } else if let Some(&i) = ds.first() {
+                    self.s.focus_donor = i;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_key(&mut self, k: KeyEvent, ctrl: bool) {
+        let Some(e) = &mut self.edit else { return };
+        match k.code {
+            KeyCode::Esc => self.edit = None,
+            KeyCode::Enter | KeyCode::Tab => {
+                let e = self.edit.take().unwrap();
+                self.commit_edit(e);
+            }
+            KeyCode::Backspace => {
+                e.buf.pop();
+            }
+            KeyCode::Char('u') if ctrl => e.buf.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let trimmed = e.buf.trim_end().len();
+                e.buf.truncate(trimmed);
+                let cut = e.buf.rfind([' ', '/', '\\']).map(|p| p + 1).unwrap_or(0);
+                e.buf.truncate(cut);
+            }
+            KeyCode::Char(c) if !ctrl => e.buf.push(c),
+            _ => {}
+        }
+    }
+
+    pub fn lang_matches(filter: &str) -> Vec<(&'static str, String)> {
+        let f = filter.trim().to_lowercase();
+        let mut all: Vec<&lang::Lang> = lang::LANGS
+            .iter()
+            .filter(|l| {
+                f.is_empty()
+                    || l.name.to_lowercase().starts_with(&f)
+                    || l.bib.starts_with(&f)
+                    || l.term.starts_with(&f)
+                    || l.alpha2 == f
+                    || l.aliases.iter().any(|a| a.starts_with(&f))
+            })
+            .collect();
+        all.sort_by_key(|l| l.name);
+        let mut v: Vec<(&'static str, String)> = Vec::new();
+        if f.is_empty() || "undetermined".starts_with(&f) || f == "und" {
+            v.push(("und", "Undetermined".into()));
+        }
+        v.extend(all.into_iter().map(|l| (l.bib, format!("{}  ({})", l.name, l.bib))));
+        v
+    }
+
+    fn popup_key(&mut self, k: KeyEvent) {
+        let Some(popup) = self.popup.take() else { return };
+        match popup {
+            Popup::Help | Popup::Log => {
+                if !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) | KeyCode::F(8))
+                    && !matches!(k.code, KeyCode::Char('?') | KeyCode::Char('L'))
+                {
+                    self.popup = Some(popup);
+                }
+            }
+            Popup::Confirm => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.s.start_mux(true),
+                _ => self.toast("nothing written"),
+            },
+            Popup::Lang { donor, kind, track, mut filter, mut sel } => {
+                let n = Self::lang_matches(&filter).len();
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        if let Some((code, _)) = Self::lang_matches(&filter).get(sel) {
+                            self.names_mut(donor, kind, track).language = Some(code.to_string());
+                            self.s.replan();
+                        }
+                        return;
+                    }
+                    KeyCode::Down => sel = (sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up => sel = sel.saturating_sub(1),
+                    KeyCode::PageDown => sel = (sel + 10).min(n.saturating_sub(1)),
+                    KeyCode::PageUp => sel = sel.saturating_sub(10),
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        sel = 0;
+                    }
+                    KeyCode::Char(c) => {
+                        filter.push(c);
+                        sel = 0;
+                    }
+                    _ => {}
+                }
+                self.popup = Some(Popup::Lang { donor, kind, track, filter, sel });
+            }
             Popup::Picker(mut p) => match p.key(k) {
                 picker::Outcome::Open => self.popup = Some(Popup::Picker(p)),
                 picker::Outcome::Cancel => {}
-                picker::Outcome::Chosen(path) => {
-                    let s = path.display().to_string();
-                    match p.field {
-                        Field::Target => self.target = s,
-                        Field::Donor => self.donor = s,
-                        _ => {
-                            // A folder was chosen: keep the planned file name.
-                            let file = self
-                                .plan
-                                .as_ref()
-                                .and_then(|p| p.as_ref().ok())
-                                .and_then(|p| p.output.file_name().map(|n| n.to_os_string()))
-                                .unwrap_or_else(|| "output.mkv".into());
-                            self.output = path.join(file).display().to_string();
-                        }
-                    }
-                    self.commit(p.field);
-                    // Move on to the next empty file field.
-                    if p.field == Field::Target && self.donor.trim().is_empty() {
-                        self.focus = 1;
-                    }
-                }
+                picker::Outcome::Chosen(path) => self.picked(p.purpose, path),
             },
         }
     }
+
+    fn picked(&mut self, purpose: Purpose, path: PathBuf) {
+        match purpose {
+            Purpose::Target => {
+                self.s.set_target(path);
+                self.levels = Levels::default();
+                self.go(Step::Sources);
+            }
+            Purpose::Donor => self.add_paths(vec![path]),
+            Purpose::OutputFolder => {
+                // A folder was chosen: keep the planned file name.
+                let file = self
+                    .s
+                    .plan_ok()
+                    .and_then(|p| p.output.file_name().map(|n| n.to_os_string()))
+                    .unwrap_or_else(|| "output.mkv".into());
+                self.s.output = path.join(file).display().to_string();
+                self.s.replan();
+            }
+        }
+    }
+
+    fn hit_at(&self, col: u16, row: u16) -> Option<Hit> {
+        // Later hits are drawn on top (popups last).
+        self.hits.iter().rev().find(|(r, _)| contains(*r, col, row)).map(|(_, h)| h.clone())
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        let (col, row) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.edit.is_some() {
+                    let e = self.edit.take().unwrap();
+                    self.commit_edit(e);
+                }
+                match self.hit_at(col, row) {
+                    Some(Hit::Key(code)) => self.key(KeyEvent::new(code, KeyModifiers::NONE)),
+                    Some(Hit::Row(k, key)) if self.popup.is_none() => {
+                        self.cursor = k;
+                        self.cursor_item = self.nav().get(k).map(|x| x.1.clone());
+                        self.strip_follows_cursor();
+                        match key {
+                            Some(code) => self.key(KeyEvent::new(code, KeyModifiers::NONE)),
+                            None => {
+                                if let Some(it) = self.current() {
+                                    // A click ticks, toggles or presses: what Space does.
+                                    self.toggle(it);
+                                }
+                            }
+                        }
+                    }
+                    Some(Hit::Timeline) if self.popup.is_none() => {
+                        self.drag = Some(Drag { col, view: self.view, moved: false });
+                    }
+                    Some(Hit::FocusDonor(i)) => self.s.focus_donor = i,
+                    Some(Hit::Popup(n)) => self.popup_click(n),
+                    _ => {
+                        // A click outside a popup closes it (except while confirming).
+                        if matches!(self.popup, Some(Popup::Help | Popup::Log | Popup::Lang { .. })) {
+                            self.popup = None;
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(d) = &mut self.drag {
+                    let w = self.plot.width.max(1) as f64;
+                    let span = d.view.1 - d.view.0;
+                    let dx = col as f64 - d.col as f64;
+                    if dx.abs() >= 1.0 {
+                        d.moved = true;
+                    }
+                    let dur = self.s.duration();
+                    let a = (d.view.0 - dx / w * span).clamp(0.0, (dur - span).max(0.0));
+                    self.view = (a, a + span);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(d) = self.drag.take() {
+                    if !d.moved {
+                        let t = self.time_at(col);
+                        self.set_playhead(t);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                if let Some(Popup::Lang { sel, filter, .. }) = &mut self.popup {
+                    let n = Self::lang_matches(filter).len();
+                    *sel = if up { sel.saturating_sub(3) } else { (*sel + 3).min(n.saturating_sub(1)) };
+                } else if let Some(Popup::Picker(p)) = &mut self.popup {
+                    p.scroll(if up { -3 } else { 3 });
+                } else if self.popup.is_some() {
+                } else if contains(self.plot, col, row) || matches!(self.hit_at(col, row), Some(Hit::Timeline)) {
+                    let t = self.time_at(col);
+                    self.zoom(if up { 0.8 } else { 1.25 }, t);
+                } else if col < self.plot.x.saturating_sub(17) {
+                    // The panel scrolls.
+                    self.follow = false;
+                    self.scroll = if up { self.scroll.saturating_sub(3) } else { self.scroll + 3 };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn popup_click(&mut self, n: usize) {
+        if n == usize::MAX - 1 {
+            // Inside the popup, on nothing in particular.
+            return;
+        }
+        if n == usize::MAX {
+            // Outside: closes it, except a confirmation (it needs an answer).
+            if !matches!(self.popup, Some(Popup::Confirm)) {
+                self.popup = None;
+            }
+            return;
+        }
+        match self.popup.take() {
+            Some(Popup::Lang { donor, kind, track, filter, .. }) => {
+                if let Some((code, _)) = Self::lang_matches(&filter).get(n) {
+                    self.names_mut(donor, kind, track).language = Some(code.to_string());
+                    self.s.replan();
+                }
+            }
+            Some(Popup::Picker(mut p)) => match p.click(n) {
+                picker::Outcome::Open => self.popup = Some(Popup::Picker(p)),
+                picker::Outcome::Cancel => {}
+                picker::Outcome::Chosen(path) => self.picked(p.purpose, path),
+            },
+            Some(Popup::Confirm) => {
+                if n == 0 {
+                    self.s.start_mux(true)
+                } else {
+                    self.toast("nothing written")
+                }
+            }
+            other => self.popup = other,
+        }
+    }
+
+    pub fn time_at(&self, col: u16) -> f64 {
+        let w = self.plot.width.max(1) as f64;
+        let x = (col.saturating_sub(self.plot.x)) as f64 + 0.5;
+        (self.view.0 + x / w * (self.view.1 - self.view.0)).clamp(0.0, self.s.duration())
+    }
+}
+
+fn contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+}
+
+/// Paths from pasted or dropped text: one per line, or several quoted on one line.
+fn parse_paths(s: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if PathBuf::from(line.trim_matches(['"', '\''])).exists() {
+            out.push(PathBuf::from(line.trim_matches(['"', '\''])));
+            continue;
+        }
+        // Several quoted paths, or space-separated with backslash escapes (Linux terminals).
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, quote) {
+                ('"' | '\'', None) => quote = Some(c),
+                (q, Some(open)) if q == open => quote = None,
+                ('\\', None) if chars.peek() == Some(&' ') => cur.push(chars.next().unwrap()),
+                (' ', None) => {
+                    if !cur.is_empty() {
+                        out.push(PathBuf::from(std::mem::take(&mut cur)));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(PathBuf::from(cur));
+        }
+    }
+    out
+}
+
+fn open_folder(file: &std::path::Path) {
+    let dir = file.parent().unwrap_or(file);
+    #[cfg(windows)]
+    let _ = driftless_core::tools::command(std::path::Path::new("explorer"))
+        .arg(format!("/select,{}", file.display()))
+        .spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let _ = dir;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyEvent;
-
-    fn screen(app: &mut App) -> String {
-        let mut t = ratatui::Terminal::new(TestBackend::new(140, 45)).unwrap();
-        t.draw(|f| ui::draw(f, app)).unwrap();
-        let buf = t.backend().buffer().clone();
-        (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn key(app: &mut App, code: KeyCode) {
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
-
-    #[test]
-    fn renders_empty_state_with_hints() {
-        let mut app = App::new(None, None);
-        let s = screen(&mut app);
-        for want in ["Target", "Donor", "Output", "Codec", "F5", "analyze", "offset vs coarse line", "idle"] {
-            assert!(s.contains(want), "missing {want:?} in\n{s}");
-        }
-    }
-
-    #[test]
-    fn editing_cycling_and_focus() {
-        let mut app = App::new(None, None);
-        for c in "abc".chars() {
-            key(&mut app, KeyCode::Char(c));
-        }
-        assert_eq!(app.target, "abc");
-        key(&mut app, KeyCode::Backspace);
-        assert_eq!(app.target, "ab");
-        while app.field() != Field::Codec {
-            key(&mut app, KeyCode::Tab);
-        }
-        key(&mut app, KeyCode::Right);
-        assert_eq!(app.codec_name(), "copy");
-        key(&mut app, KeyCode::Left);
-        key(&mut app, KeyCode::Left);
-        assert_eq!(app.codec_name(), "opus");
-        assert!(screen(&mut app).contains("opus"));
-    }
-
-    #[test]
-    fn picker_and_help_popups() {
-        let mut app = App::new(None, None);
-        key(&mut app, KeyCode::F(2));
-        assert!(matches!(app.popup, Some(Popup::Picker(_))));
-        assert!(screen(&mut app).contains("pick target"));
-        key(&mut app, KeyCode::Esc);
-        assert!(app.popup.is_none());
-        key(&mut app, KeyCode::F(1));
-        assert!(screen(&mut app).contains("Actions"));
-        key(&mut app, KeyCode::Char('x'));
-        assert!(app.popup.is_none());
-    }
-
-    #[test]
-    fn mux_without_analysis_only_warns() {
-        let mut app = App::new(None, None);
-        key(&mut app, KeyCode::F(6));
-        assert!(app.popup.is_none());
-        assert!(app.log.iter().any(|(_, l)| l.contains("Analyze first")));
-    }
-}
+mod tests;

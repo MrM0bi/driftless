@@ -546,7 +546,7 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
                                 ui.selectable_value(&mut app.nudge_segment, true, "segment at playhead");
                             });
                         });
-                    let d = &mut app.donors[i];
+                    let d = &mut app.s.donors[i];
                     let value: &mut f64 = match (app.nudge_segment, segment) {
                         (true, Some(k)) => {
                             if d.segment_nudges_ms.len() <= k {

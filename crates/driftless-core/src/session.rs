@@ -1,0 +1,1055 @@
+//! The interactive front ends' shared model: the chosen files and tracks, the three steps
+//! (sources → analysis → output), the worker threads for probing, analysis and mux, and the spots to
+//! check. The GUI and the TUI keep only their own view state (player, timeline, focus) on top of it,
+//! so both offer the same choices with the same rules and wording.
+
+use crate::analyze::{self, Analysis, AnalyzeOptions, GapKind, Probe};
+use crate::pipeline::{self, MuxOptions, MuxResult};
+use crate::plan::{DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source as Src, TrackId, TrackNames};
+use crate::probe::MediaInfo;
+use crate::{Codec, Event, Plan, PlanOptions, Progress, Tools, decode, probe, report};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+pub const CODECS: [&str; 7] = ["auto", "copy", "flac", "aac", "ac3", "eac3", "opus"];
+pub const MUXERS: [&str; 3] = ["auto", "ffmpeg", "mkvmerge"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    Sources,
+    Analysis,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Analyzing,
+    Muxing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogKind {
+    Normal,
+    Dim,
+    Good,
+    Warn,
+    Bad,
+}
+
+/// Options remembered between runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub last_dir: Option<PathBuf>,
+    pub codec: usize,
+    pub muxer: usize,
+    pub threshold_ms: f64,
+    pub fill: bool,
+    /// ffmpeg -max_interleave_delta 0 on every mux.
+    pub strict_interleave: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { last_dir: None, codec: 0, muxer: 0, threshold_ms: 40.0, fill: true, strict_interleave: false }
+    }
+}
+
+/// A chosen file and its probe.
+pub struct Source {
+    pub path: PathBuf,
+    pub info: Option<Result<MediaInfo, String>>,
+}
+
+impl Source {
+    fn new(path: PathBuf) -> Self {
+        Source { path, info: None }
+    }
+
+    pub fn ok(&self) -> Option<&MediaInfo> {
+        self.info.as_ref().and_then(|r| r.as_ref().ok())
+    }
+
+    pub fn name(&self) -> String {
+        self.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+}
+
+pub struct Donor {
+    pub src: Source,
+    /// Ticked audio and subtitle tracks (by order).
+    pub audio: Vec<bool>,
+    pub subs: Vec<bool>,
+    pub nudge_ms: f64,
+    /// Extra nudge per analysis segment (ms).
+    pub segment_nudges_ms: Vec<f64>,
+    /// Donor audio track the analysis correlates (`None`: automatic).
+    pub ref_track: Option<usize>,
+    pub linear: bool,
+    pub analysis: Option<Analysis>,
+    /// Language (ISO 639-2/B) and title chosen for an added track (`kind`, order); empty = default.
+    pub names: Vec<(Kind, usize, TrackNames)>,
+}
+
+impl Donor {
+    fn new(path: PathBuf) -> Self {
+        Donor {
+            src: Source::new(path),
+            audio: vec![],
+            subs: vec![],
+            nudge_ms: 0.0,
+            segment_nudges_ms: vec![],
+            ref_track: None,
+            linear: false,
+            analysis: None,
+            names: vec![],
+        }
+    }
+
+    pub fn ticked(&self) -> bool {
+        self.audio.iter().chain(&self.subs).any(|x| *x)
+    }
+
+    /// The analysis segment at target time `t` (when there are several and the dub is not linear).
+    pub fn segment_at(&self, t: f64) -> Option<usize> {
+        let a = self.analysis.as_ref().filter(|a| a.segments.len() > 1 && !self.linear)?;
+        Some(a.segments.iter().rposition(|s| s.start <= t).unwrap_or(0))
+    }
+
+    /// Add `ms` to the whole dub's nudge, or to one segment's.
+    pub fn nudge(&mut self, segment: Option<usize>, ms: f64) {
+        match segment {
+            None => self.nudge_ms += ms,
+            Some(k) => {
+                if self.segment_nudges_ms.len() <= k {
+                    self.segment_nudges_ms.resize(k + 1, 0.0);
+                }
+                self.segment_nudges_ms[k] += ms;
+            }
+        }
+    }
+
+    /// Reset the whole dub's nudge, or one segment's.
+    pub fn reset_nudge(&mut self, segment: Option<usize>) {
+        match segment {
+            None => self.nudge_ms = 0.0,
+            Some(k) => {
+                if let Some(x) = self.segment_nudges_ms.get_mut(k) {
+                    *x = 0.0;
+                }
+            }
+        }
+    }
+
+    pub fn nudge_of(&self, segment: Option<usize>) -> f64 {
+        match segment {
+            None => self.nudge_ms,
+            Some(k) => self.segment_nudges_ms.get(k).copied().unwrap_or(0.0),
+        }
+    }
+}
+
+/// The default audio track of the output, in front-end terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultPick {
+    /// Keep the target's flags.
+    Keep,
+    Target(usize),
+    Donor(usize, usize),
+}
+
+/// A spot the analysis wants looked at.
+#[derive(Clone, Debug)]
+pub struct CheckItem {
+    pub donor: usize,
+    pub time: Option<f64>,
+    pub title: String,
+    pub detail: String,
+    pub warn: bool,
+}
+
+impl CheckItem {
+    /// Where to start looking: 10 s before the spot, so the moment is heard in context.
+    pub fn start(&self) -> Option<f64> {
+        self.time.map(|t| (t - 10.0).max(0.0))
+    }
+}
+
+/// The drift viewer's data for one donor (see [`Session::drift`]).
+#[derive(Clone, Debug, Default)]
+pub struct Drift {
+    pub before: Vec<(f64, f64)>,
+    pub levels: Vec<(f64, f64, f64)>,
+    pub after: Vec<(f64, f64)>,
+}
+
+/// What a front end may want to react to after [`Session::pump`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Update {
+    /// The target's probe arrived (`Ok` or not).
+    TargetProbed,
+    DonorProbed(usize),
+    /// Every analysis finished; the plan is rebuilt and the step is Analysis.
+    AnalysisDone,
+    Muxed,
+    Failed {
+        cancelled: bool,
+    },
+}
+
+enum Msg {
+    Event(Option<usize>, Event),
+    Probed(Option<usize>, PathBuf, Result<MediaInfo, String>),
+    Analyzed(usize, Box<Analysis>),
+    AnalysisDone,
+    Muxed(Box<MuxResult>),
+    OutputProbed(PathBuf, Result<MediaInfo, String>),
+    Failed(String),
+}
+
+/// Called after every worker message so the front end redraws (egui's request_repaint, a TUI's
+/// wake-up).
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Forwards core events to the front end's thread, tagged with the donor.
+struct ChanProgress {
+    tx: Sender<Msg>,
+    wake: Waker,
+    cancel: Arc<AtomicBool>,
+    donor: Option<usize>,
+}
+
+impl ChanProgress {
+    fn send(&self, m: Msg) {
+        let _ = self.tx.send(m);
+        (self.wake)();
+    }
+
+    fn with_donor(&self, donor: Option<usize>) -> ChanProgress {
+        ChanProgress { tx: self.tx.clone(), wake: self.wake.clone(), cancel: self.cancel.clone(), donor }
+    }
+}
+
+impl Progress for ChanProgress {
+    fn event(&self, e: Event) {
+        self.send(Msg::Event(self.donor, e));
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+pub struct Session {
+    pub tools: Result<Tools, String>,
+    pub settings: Settings,
+    pub target: Option<Source>,
+    pub target_audio: Vec<bool>,
+    pub target_subs: Vec<bool>,
+    pub donors: Vec<Donor>,
+    pub step: Step,
+    pub phase: Phase,
+    pub stage: String,
+    pub fraction: f64,
+    /// Probes measured during the running analysis, per donor.
+    pub live: Vec<(usize, Probe)>,
+    pub verify_live: Vec<Probe>,
+    pub plan: Option<Result<Plan, String>>,
+    /// Session donor index of each `plan.donors[i]`.
+    pub plan_donors: Vec<usize>,
+    pub result: Option<MuxResult>,
+    /// Output path typed or chosen; empty = the plan's default.
+    pub output: String,
+    pub default_audio: DefaultPick,
+    pub log: Vec<(LogKind, String)>,
+    /// The written file's probe (before/after view).
+    pub output_info: Option<Result<MediaInfo, String>>,
+    /// When the running (or last) job started, and how long the last one took.
+    pub job_start: Option<Instant>,
+    pub last_job: Option<(String, Duration)>,
+    /// Language/title for kept target tracks.
+    pub target_names: Vec<(Kind, usize, TrackNames)>,
+    pub drop_chapters: bool,
+    pub drop_attachments: bool,
+    /// Target audio track the analysis uses as reference (`None`: automatic).
+    pub target_ref: Option<usize>,
+    /// Donor whose offsets the measurement lane shows.
+    pub focus_donor: usize,
+    cancel: Arc<AtomicBool>,
+    wake: Waker,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl Session {
+    pub fn new(tools: Result<Tools, String>, settings: Settings, wake: Waker) -> Self {
+        let (tx, rx) = channel();
+        let mut s = Session {
+            tools,
+            settings,
+            target: None,
+            target_audio: vec![],
+            target_subs: vec![],
+            donors: vec![],
+            step: Step::Sources,
+            phase: Phase::Idle,
+            stage: String::new(),
+            fraction: 0.0,
+            live: vec![],
+            verify_live: vec![],
+            plan: None,
+            plan_donors: vec![],
+            result: None,
+            output: String::new(),
+            default_audio: DefaultPick::Keep,
+            log: vec![],
+            output_info: None,
+            job_start: None,
+            last_job: None,
+            target_names: vec![],
+            drop_chapters: false,
+            drop_attachments: false,
+            target_ref: None,
+            focus_donor: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            wake,
+            tx,
+            rx,
+        };
+        match &s.tools {
+            Ok(t) => {
+                let mkv = t.mkvmerge.as_ref().map(|p| format!(", mkvmerge {}", p.display())).unwrap_or_default();
+                let line = format!("ffmpeg: {}{mkv}", t.ffmpeg.display());
+                s.log(LogKind::Dim, line)
+            }
+            Err(e) => {
+                let e = format!("{e}. Put ffmpeg and ffprobe next to driftless or on PATH.");
+                s.log(LogKind::Bad, e)
+            }
+        }
+        s
+    }
+
+    pub fn log(&mut self, kind: LogKind, s: String) {
+        self.log.push((kind, s));
+        if self.log.len() > 1500 {
+            self.log.drain(..300);
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.phase != Phase::Idle
+    }
+
+    pub fn target_info(&self) -> Option<&MediaInfo> {
+        self.target.as_ref().and_then(|t| t.ok())
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.target_info().map(|t| t.duration).unwrap_or(0.0)
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        CODECS[self.settings.codec.min(CODECS.len() - 1)]
+    }
+
+    pub fn muxer_name(&self) -> &'static str {
+        MUXERS[self.settings.muxer.min(MUXERS.len() - 1)]
+    }
+
+    // ---- sources ---------------------------------------------------------------------------
+
+    /// Files from the command line or a drop: the first becomes the target when none is set, the
+    /// rest donors.
+    pub fn add_files(&mut self, files: Vec<PathBuf>) {
+        for f in files {
+            if self.target.is_none() {
+                self.set_target(f);
+            } else {
+                self.add_donor(f);
+            }
+        }
+    }
+
+    pub fn set_target(&mut self, p: PathBuf) {
+        self.remember_dir(&p);
+        self.target = Some(Source::new(p.clone()));
+        self.target_audio.clear();
+        self.target_subs.clear();
+        self.target_names.clear();
+        self.target_ref = None;
+        self.invalidate_all();
+        self.probe(None, p);
+    }
+
+    pub fn add_donor(&mut self, p: PathBuf) {
+        self.remember_dir(&p);
+        self.donors.push(Donor::new(p.clone()));
+        let i = self.donors.len() - 1;
+        self.invalidate_plan();
+        self.step = Step::Sources;
+        self.probe(Some(i), p);
+    }
+
+    pub fn remove_target(&mut self) {
+        self.target = None;
+        self.target_audio.clear();
+        self.target_subs.clear();
+        self.invalidate_all();
+    }
+
+    pub fn remove_donor(&mut self, i: usize) {
+        if i < self.donors.len() {
+            self.donors.remove(i);
+            self.focus_donor = 0;
+            self.invalidate_plan();
+            self.step = Step::Sources;
+        }
+    }
+
+    fn remember_dir(&mut self, p: &Path) {
+        if let Some(dir) = p.parent().filter(|d| d.is_dir()) {
+            self.settings.last_dir = Some(dir.to_path_buf());
+        }
+    }
+
+    fn probe(&mut self, donor: Option<usize>, path: PathBuf) {
+        let Ok(tools) = self.tools.clone() else { return };
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let r = probe(&tools, &path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Probed(donor, path, r));
+            wake();
+        });
+    }
+
+    /// A new target or reference: every analysis is void.
+    fn invalidate_all(&mut self) {
+        for d in &mut self.donors {
+            d.analysis = None;
+        }
+        self.invalidate_plan();
+        self.step = Step::Sources;
+    }
+
+    fn invalidate_plan(&mut self) {
+        self.output_info = None;
+        self.plan = None;
+        self.plan_donors.clear();
+        self.result = None;
+        self.verify_live.clear();
+    }
+
+    /// Default ticks for a freshly probed file: every target track; per donor the first audio
+    /// language the target lacks.
+    fn default_ticks(&mut self, donor: Option<usize>) {
+        match donor {
+            None => {
+                let Some(t) = self.target_info() else { return };
+                let (a, s) = (t.audio.len(), t.subtitles.len());
+                self.target_audio = vec![true; a];
+                self.target_subs = vec![true; s];
+            }
+            Some(i) => {
+                let target = self.target_info().cloned();
+                let Some(d) = self.donors.get_mut(i) else { return };
+                let Some(info) = d.src.ok() else { return };
+                let pick = target.as_ref().and_then(|t| analyze::pick_dub_track(t, info, None).ok());
+                d.audio = (0..info.audio.len()).map(|k| Some(k) == pick).collect();
+                d.subs = vec![false; info.subtitles.len()];
+            }
+        }
+    }
+
+    // ---- analysis --------------------------------------------------------------------------
+
+    /// Choose the target track the analysis measures against: every analysis is void.
+    pub fn set_target_ref(&mut self, t: Option<usize>) {
+        if self.target_ref != t {
+            self.target_ref = t;
+            self.invalidate_all();
+        }
+    }
+
+    /// Choose a donor's analysis track: its analysis is void.
+    pub fn set_donor_ref(&mut self, i: usize, t: Option<usize>) {
+        if let Some(d) = self.donors.get_mut(i) {
+            if d.ref_track != t {
+                d.ref_track = t;
+                d.analysis = None;
+                self.invalidate_plan();
+                self.step = Step::Sources;
+            }
+        }
+    }
+
+    /// The target reference the analysis will use (or used).
+    pub fn effective_target_ref(&self) -> Option<usize> {
+        if let Some(t) = self.target_ref {
+            return Some(t);
+        }
+        if let Some(a) = self.active_donors().iter().find_map(|&i| self.donors[i].analysis.as_ref()) {
+            return Some(a.target.track);
+        }
+        let t = self.target_info()?;
+        let d = self.active_donors().first().and_then(|&i| self.donors[i].src.ok())?;
+        analyze::pick_reference_pair(t, d).ok()
+    }
+
+    /// The donor audio track the analysis will use (or used): pinned, measured, else one in the
+    /// target reference's language, else the dub.
+    pub fn effective_donor_ref(&self, i: usize) -> Option<usize> {
+        let d = self.donors.get(i)?;
+        let lang = self
+            .effective_target_ref()
+            .and_then(|k| self.target_info().and_then(|t| t.audio.get(k)).and_then(|a| a.language.clone()));
+        d.ref_track.or_else(|| d.analysis.as_ref().map(|a| a.donor.track)).or_else(|| {
+            let m = d.src.ok()?;
+            lang.as_ref()
+                .and_then(|l| m.audio.iter().find(|a| a.language.as_ref() == Some(l)).map(|a| a.order))
+                .or_else(|| d.audio.iter().position(|x| *x))
+        })
+    }
+
+    /// Donors that take part (probed, at least one track ticked).
+    pub fn active_donors(&self) -> Vec<usize> {
+        self.donors.iter().enumerate().filter(|(_, d)| d.src.ok().is_some() && d.ticked()).map(|(i, _)| i).collect()
+    }
+
+    pub fn can_analyze(&self) -> bool {
+        !self.busy() && self.tools.is_ok() && self.target_info().is_some() && !self.active_donors().is_empty()
+    }
+
+    pub fn analyzed(&self) -> bool {
+        let a = self.active_donors();
+        !a.is_empty() && a.iter().all(|&i| self.donors[i].analysis.is_some())
+    }
+
+    pub fn start_analysis(&mut self) {
+        if !self.can_analyze() {
+            return;
+        }
+        let (Ok(tools), Some(t)) = (self.tools.clone(), self.target_info().cloned()) else { return };
+        let jobs: Vec<(usize, MediaInfo, AnalyzeOptions)> = self
+            .active_donors()
+            .into_iter()
+            .filter(|&i| self.donors[i].analysis.is_none())
+            .map(|i| {
+                let d = &self.donors[i];
+                let dub = d.audio.iter().position(|x| *x);
+                let opts = AnalyzeOptions {
+                    dub_track: dub,
+                    target_track: self.target_ref,
+                    ref_track: d.ref_track,
+                    ..AnalyzeOptions::default()
+                };
+                (i, d.src.ok().unwrap().clone(), opts)
+            })
+            .collect();
+        self.invalidate_plan();
+        self.live.clear();
+        self.phase = Phase::Analyzing;
+        let base = self.progress();
+        let n = jobs.len();
+        std::thread::spawn(move || {
+            for (k, (i, d, opts)) in jobs.into_iter().enumerate() {
+                let p = base.with_donor(Some(i));
+                if n > 1 {
+                    p.stage(&format!("donor {} of {n}: {}", k + 1, d.name()));
+                }
+                match analyze::analyze(&tools, &t, &d, &opts, &p) {
+                    Ok(a) => p.send(Msg::Analyzed(i, Box::new(a))),
+                    Err(e) => return p.send(Msg::Failed(format!("{}: {e:#}", d.name()))),
+                }
+            }
+            base.send(Msg::AnalysisDone);
+        });
+    }
+
+    /// Spots to look at, from every analysis: uncertain cut scenes first, then by time.
+    pub fn checks(&self) -> Vec<CheckItem> {
+        let mut v = Vec::new();
+        for (i, d) in self.donors.iter().enumerate() {
+            let Some(a) = &d.analysis else { continue };
+            for g in a.gaps.iter().filter(|g| g.kind == GapKind::Cut) {
+                if g.by_video {
+                    v.push(CheckItem {
+                        donor: i,
+                        time: Some(g.start),
+                        title: format!("Cut scene at {}, placed by the picture", report::hms(g.start)),
+                        detail: format!("Original audio fills {:.0} s.", g.end - g.start),
+                        warn: false,
+                    });
+                } else if g.uncertainty > 0.5 {
+                    v.push(CheckItem {
+                        donor: i,
+                        time: Some(g.start),
+                        title: format!(
+                            "Cut scene near {}, placed to ±{:.0} s",
+                            report::hms(g.start + g.uncertainty),
+                            g.uncertainty
+                        ),
+                        detail: format!("Original audio fills {:.0} s. Play it to judge.", g.end - g.start),
+                        warn: true,
+                    });
+                }
+            }
+            for (k, s) in a.segments.iter().enumerate() {
+                let len = s.end - s.start;
+                if a.segments.len() > 1 && (s.probes < 8 || len < 120.0) {
+                    let neighbour = a.segments.get(k.wrapping_sub(1)).or(a.segments.get(k + 1)).map(|n| n.offset);
+                    let diff =
+                        neighbour.map(|o| format!(", offset {:+.0} ms from the one before", (s.offset - o) * 1000.0));
+                    v.push(CheckItem {
+                        donor: i,
+                        time: Some(s.start),
+                        title: format!("Short segment {} – {}", report::hms(s.start), report::hms(s.end)),
+                        detail: format!("{} measurements{}", s.probes, diff.unwrap_or_default()),
+                        warn: false,
+                    });
+                }
+            }
+        }
+        v.sort_by(|a, b| b.warn.cmp(&a.warn).then(a.time.unwrap_or(0.0).total_cmp(&b.time.unwrap_or(0.0))));
+        v
+    }
+
+    // ---- plan ------------------------------------------------------------------------------
+
+    fn plan_options(&self) -> (PlanOptions, Vec<usize>) {
+        let used: Vec<usize> =
+            self.active_donors().into_iter().filter(|&i| self.donors[i].analysis.is_some()).collect();
+        let pick = |v: &[bool]| -> Vec<usize> { v.iter().enumerate().filter(|(_, x)| **x).map(|(k, _)| k).collect() };
+        let clean = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let names = |v: &[(Kind, usize, TrackNames)]| -> Vec<(Kind, usize, TrackNames)> {
+            v.iter()
+                .map(|n| (n.0, n.1, TrackNames { language: clean(&n.2.language), title: clean(&n.2.title) }))
+                .collect()
+        };
+        let donors = used
+            .iter()
+            .map(|&i| {
+                let d = &self.donors[i];
+                DonorOptions {
+                    audio: Some(pick(&d.audio)),
+                    subs: pick(&d.subs),
+                    names: names(&d.names),
+                    nudge: d.nudge_ms / 1000.0,
+                    segment_nudges: d.segment_nudges_ms.iter().map(|x| x / 1000.0).collect(),
+                    linear: d.linear,
+                }
+            })
+            .collect();
+        let default_audio = match self.default_audio {
+            DefaultPick::Keep => DefaultAudio::Keep,
+            DefaultPick::Target(t) => DefaultAudio::Track(TrackId::new(Src::Target, Kind::Audio, t)),
+            DefaultPick::Donor(i, t) => match used.iter().position(|&u| u == i) {
+                Some(k) => DefaultAudio::Track(TrackId::new(Src::Donor(k), Kind::Audio, t)),
+                None => DefaultAudio::Keep,
+            },
+        };
+        let mkvmerge = self.tools.as_ref().is_ok_and(|t| t.mkvmerge.is_some());
+        let o = PlanOptions {
+            output: Some(self.output.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
+            target_audio: Some(pick(&self.target_audio)),
+            target_subs: Some(pick(&self.target_subs)),
+            donors,
+            codec: Codec::parse(self.codec_name()),
+            bitrate: None,
+            sample_rate: None,
+            default_audio,
+            no_fill: !self.settings.fill,
+            muxer: Muxer::parse(self.muxer_name()),
+            mkvmerge_available: mkvmerge,
+            target_names: names(&self.target_names),
+            tweaks: MuxTweaks {
+                strict_interleave: self.settings.strict_interleave,
+                drop_chapters: self.drop_chapters,
+                drop_attachments: self.drop_attachments,
+            },
+        };
+        (o, used)
+    }
+
+    /// Rebuild the plan from the analyses and the current choices (cheap; after every edit).
+    pub fn replan(&mut self) {
+        self.result = None;
+        self.output_info = None;
+        self.verify_live.clear();
+        let Some(t) = self.target_info().cloned() else { return };
+        if !self.analyzed() {
+            self.plan = None;
+            self.plan_donors.clear();
+            return;
+        }
+        let (o, used) = self.plan_options();
+        let pairs: Vec<(&Analysis, &MediaInfo)> = used
+            .iter()
+            .map(|&i| (self.donors[i].analysis.as_ref().unwrap(), self.donors[i].src.ok().unwrap()))
+            .collect();
+        self.plan = Some(Plan::build(&t, &pairs, &o).map_err(|e| format!("{e:#}")));
+        self.plan_donors = used;
+    }
+
+    pub fn plan_ok(&self) -> Option<&Plan> {
+        self.plan.as_ref().and_then(|p| p.as_ref().ok())
+    }
+
+    /// The plan's entry for session donor `i`.
+    pub fn donor_plan(&self, i: usize) -> Option<&crate::plan::DonorPlan> {
+        let k = self.plan_donors.iter().position(|&x| x == i)?;
+        self.plan_ok()?.donors.get(k)
+    }
+
+    /// What the drift viewer shows for session donor `i`: each confident probe's deviation from one
+    /// offset (ms), the planned levels `(start, end, ms)` (from the plan when there is one, so nudges
+    /// move them at once), and after a mux the verification's deviations (should hug 0).
+    pub fn drift(&self, i: usize) -> Drift {
+        let analysis = self.donors.get(i).and_then(|d| d.analysis.as_ref());
+        let plan = self.donor_plan(i);
+        let (before, levels) = match analysis {
+            Some(a) => (
+                a.probes.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
+                match plan {
+                    Some(dp) if dp.segments.len() == a.segments.len() => dp
+                        .segments
+                        .iter()
+                        .zip(&a.segments)
+                        .map(|(ps, s)| (s.start, s.end, (ps.offset - a.offset) * 1000.0))
+                        .collect(),
+                    Some(dp) => {
+                        let end = a.segments.last().map(|s| s.end).unwrap_or(0.0);
+                        dp.segments.iter().map(|ps| (ps.start, end, (ps.offset - a.offset) * 1000.0)).collect()
+                    }
+                    None => a.segments.iter().map(|s| (s.start, s.end, (s.offset - a.offset) * 1000.0)).collect(),
+                },
+            ),
+            None => (
+                self.live
+                    .iter()
+                    .filter(|(d, x)| *d == i && x.confident)
+                    .map(|(_, x)| (x.target_time, x.residual * 1000.0))
+                    .collect(),
+                vec![],
+            ),
+        };
+        let after =
+            self.verify_live.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect();
+        Drift { before, levels, after }
+    }
+
+    /// The drift viewer's range (ms) fitted to the central 80 % of the measurements, so edit steps
+    /// stay visible next to outliers and a short level far away (Southpaw's credits are 6 % of the
+    /// probes, 6.8 s off); planned levels within a second stay in view, so a nudge is seen to move.
+    pub fn drift_fit(&self, i: usize) -> (f64, f64) {
+        let d = self.drift(i);
+        let mut ys: Vec<f64> = d.before.iter().chain(&d.after).map(|p| p.1).collect();
+        ys.sort_by(f64::total_cmp);
+        if ys.is_empty() {
+            return (-50.0, 50.0);
+        }
+        let mut lo = ys[(ys.len() as f64 * 0.10) as usize].min(0.0);
+        let mut hi = ys[((ys.len() as f64 * 0.90) as usize).min(ys.len() - 1)].max(0.0);
+        if self.donor_plan(i).is_some() {
+            for v in d.levels.iter().map(|l| l.2).filter(|v| v.abs() < 1000.0) {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        let mid = (lo + hi) / 2.0;
+        let half = ((hi - lo) * 0.6).max(40.0);
+        (mid - half, mid + half)
+    }
+
+    /// What lies at target time `t` for each analyzed donor: an offset or a stretch of original audio.
+    pub fn describe_at(&self, t: f64) -> Vec<(usize, String)> {
+        let mut v = Vec::new();
+        for i in self.active_donors() {
+            let Some(a) = &self.donors[i].analysis else { continue };
+            if let Some(g) = a.gaps.iter().find(|g| t >= g.start && t < g.end) {
+                let kind = match g.kind {
+                    GapKind::Lead => "before the dub starts",
+                    GapKind::Cut => "scene the donor lacks",
+                    GapKind::Tail => "after the dub ends",
+                };
+                v.push((i, format!("original audio ({kind})")));
+            } else if let Some(seg) = a.segments.iter().find(|x| t >= x.start && t < x.end) {
+                v.push((i, format!("offset {:+.3} s", seg.offset)));
+            }
+        }
+        v
+    }
+
+    // ---- mux -------------------------------------------------------------------------------
+
+    pub fn can_mux(&self) -> bool {
+        !self.busy() && self.plan_ok().is_some()
+    }
+
+    /// The output file exists already (the front end asks before replacing it).
+    pub fn output_exists(&self) -> bool {
+        self.plan_ok().is_some_and(|p| p.output.exists())
+    }
+
+    pub fn start_mux(&mut self, force: bool) {
+        if !self.can_mux() {
+            return;
+        }
+        let (Ok(tools), Some(plan), Some(t)) =
+            (self.tools.clone(), self.plan_ok().cloned(), self.target_info().cloned())
+        else {
+            return;
+        };
+        let donors: Vec<MediaInfo> =
+            self.plan_donors.iter().filter_map(|&i| self.donors[i].src.ok().cloned()).collect();
+        let opts = MuxOptions { threshold_ms: self.settings.threshold_ms, force, ..MuxOptions::default() };
+        self.phase = Phase::Muxing;
+        self.verify_live.clear();
+        self.result = None;
+        let p = self.progress();
+        std::thread::spawn(move || {
+            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, &donors, &opts, &p) {
+                Ok(r) => Msg::Muxed(Box::new(r)),
+                Err(e) => Msg::Failed(format!("{e:#}")),
+            };
+            p.send(msg);
+        });
+    }
+
+    /// Start over with a new film (keeps settings).
+    pub fn reset(&mut self) {
+        self.remove_target();
+        self.donors.clear();
+        self.output.clear();
+        self.default_audio = DefaultPick::Keep;
+        self.step = Step::Sources;
+    }
+
+    // ---- jobs ------------------------------------------------------------------------------
+
+    fn progress(&mut self) -> ChanProgress {
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.stage.clear();
+        self.fraction = 0.0;
+        self.job_start = Some(Instant::now());
+        ChanProgress { tx: self.tx.clone(), wake: self.wake.clone(), cancel: self.cancel.clone(), donor: None }
+    }
+
+    pub fn cancel(&mut self) {
+        if self.busy() && !self.cancel.swap(true, Ordering::Relaxed) {
+            self.log(LogKind::Warn, "cancelling...".into());
+        }
+    }
+
+    /// Drain worker messages; returns what changed.
+    pub fn pump(&mut self) -> Vec<Update> {
+        let mut v = Vec::new();
+        while let Ok(m) = self.rx.try_recv() {
+            v.extend(self.handle(m));
+        }
+        v
+    }
+
+    fn handle(&mut self, m: Msg) -> Option<Update> {
+        match m {
+            Msg::Event(_, Event::Stage(s)) => {
+                self.log(LogKind::Normal, format!("• {s}"));
+                self.stage = s;
+                self.fraction = 0.0;
+            }
+            Msg::Event(_, Event::Fraction(f)) => self.fraction = f,
+            Msg::Event(_, Event::Info(s)) => self.log(LogKind::Dim, format!("  {s}")),
+            Msg::Event(d, Event::Probe(p)) => {
+                if self.phase == Phase::Muxing {
+                    self.verify_live.push(p)
+                } else if let Some(d) = d {
+                    self.live.push((d, p))
+                }
+            }
+            Msg::Probed(slot, path, r) => {
+                let src = match slot {
+                    None => self.target.as_mut(),
+                    Some(i) => self.donors.get_mut(i).map(|d| &mut d.src),
+                };
+                // Ignore results for a file that has been replaced since.
+                let src = src.filter(|s| s.path == path)?;
+                let name = src.name();
+                let line = match &r {
+                    Ok(m) => (LogKind::Dim, format!("{name}: {}", report::media_line(m))),
+                    Err(e) => (LogKind::Bad, format!("{name}: {e}")),
+                };
+                src.info = Some(r);
+                self.log(line.0, line.1);
+                self.default_ticks(slot);
+                return match slot {
+                    None => {
+                        // Donor ticks depend on the target's languages.
+                        for i in 0..self.donors.len() {
+                            if !self.donors[i].audio.iter().any(|x| *x) {
+                                self.default_ticks(Some(i));
+                            }
+                        }
+                        Some(Update::TargetProbed)
+                    }
+                    Some(i) => Some(Update::DonorProbed(i)),
+                };
+            }
+            Msg::Analyzed(i, a) => {
+                for l in report::analysis_lines(&a) {
+                    let kind = if l.starts_with("warning") { LogKind::Warn } else { LogKind::Normal };
+                    self.log(kind, l);
+                }
+                if let Some(d) = self.donors.get_mut(i) {
+                    d.analysis = Some(*a);
+                }
+            }
+            Msg::AnalysisDone => {
+                self.phase = Phase::Idle;
+                self.stage = "analysis done".into();
+                self.fraction = 1.0;
+                self.focus_donor = self.active_donors().first().copied().unwrap_or(0);
+                self.replan();
+                if let Some(Err(e)) = &self.plan {
+                    let e = format!("plan: {e}");
+                    self.log(LogKind::Warn, e);
+                }
+                self.step = Step::Analysis;
+                self.done_job("Analysis");
+                return Some(Update::AnalysisDone);
+            }
+            Msg::Muxed(r) => {
+                self.phase = Phase::Idle;
+                self.fraction = 1.0;
+                for l in report::verification_lines(&r.verification) {
+                    let kind = if l.contains("FAIL") { LogKind::Bad } else { LogKind::Normal };
+                    self.log(kind, l);
+                }
+                match (&r.file, r.pass) {
+                    (Some(f), true) => self.log(LogKind::Good, format!("PASS  wrote {}", f.display())),
+                    (Some(f), false) => self.log(LogKind::Bad, format!("FAIL  kept {}", f.display())),
+                    (None, _) => self.log(LogKind::Bad, "FAIL  verification failed; output removed".into()),
+                }
+                self.stage = if r.pass { "verified".into() } else { "verification failed".into() };
+                self.output_info = None;
+                if let (Some(f), Ok(tools)) = (r.file.clone(), self.tools.clone()) {
+                    let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                    std::thread::spawn(move || {
+                        let res = probe(&tools, &f).map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Msg::OutputProbed(f, res));
+                        wake();
+                    });
+                }
+                self.result = Some(*r);
+                self.done_job("Mux and verification");
+                return Some(Update::Muxed);
+            }
+            Msg::OutputProbed(path, res) => {
+                if self.result.as_ref().and_then(|r| r.file.as_ref()) == Some(&path) {
+                    self.output_info = Some(res);
+                }
+            }
+            Msg::Failed(e) => {
+                self.phase = Phase::Idle;
+                let cancelled = e.ends_with("cancelled");
+                self.stage = if cancelled { "cancelled".into() } else { "failed".into() };
+                self.log(if cancelled { LogKind::Warn } else { LogKind::Bad }, e);
+                self.done_job(if cancelled { "Cancelled" } else { "Failed" });
+                return Some(Update::Failed { cancelled });
+            }
+        }
+        None
+    }
+
+    fn done_job(&mut self, what: &str) {
+        if let Some(t) = self.job_start.take() {
+            self.last_job = Some((what.to_string(), t.elapsed()));
+        }
+    }
+}
+
+/// Audio level for a timeline lane: the analysis envelope (cached once analyzed) as `points`
+/// peaks scaled between the 5th and 99.5th percentile, and the file's duration in the envelope.
+pub fn level(tools: &Tools, media: &MediaInfo, track: usize, points: usize) -> Option<(Vec<f32>, f64)> {
+    let cache = decode::default_cache_dir();
+    let env =
+        decode::envelope(tools, &media.path, track, media.duration, cache.as_deref(), &crate::progress::Silent).ok()?;
+    Some((level_points(&env.data, points), env.duration()))
+}
+
+fn level_points(env: &[f32], points: usize) -> Vec<f32> {
+    if env.is_empty() {
+        return vec![];
+    }
+    let per = env.len().div_ceil(points.max(1)).max(1);
+    let peaks: Vec<f32> = env.chunks(per).map(|c| c.iter().copied().fold(f32::MIN, f32::max)).collect();
+    let mut sorted = peaks.clone();
+    sorted.sort_by(f32::total_cmp);
+    let lo = sorted[(sorted.len() as f32 * 0.05) as usize];
+    let hi = sorted[((sorted.len() as f32 * 0.995) as usize).min(sorted.len() - 1)];
+    let span = (hi - lo).max(1e-6);
+    peaks.iter().map(|x| ((x - lo) / span).clamp(0.0, 1.0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Session {
+        // No ffmpeg in unit tests: probing is skipped, paths are still assigned.
+        Session::new(Err("no tools in tests".into()), Settings::default(), Arc::new(|| {}))
+    }
+
+    #[test]
+    fn files_become_target_then_donors() {
+        let mut s = session();
+        s.add_files(vec!["/m/target.mkv".into(), "/m/de.mp4".into(), "/m/fr.mp4".into()]);
+        assert_eq!(s.target.as_ref().unwrap().path, PathBuf::from("/m/target.mkv"));
+        assert_eq!(s.donors.len(), 2);
+        assert_eq!(s.donors[1].src.path, PathBuf::from("/m/fr.mp4"));
+    }
+
+    #[test]
+    fn nothing_starts_without_probed_files() {
+        let mut s = session();
+        s.add_files(vec!["/m/target.mkv".into(), "/m/de.mp4".into()]);
+        s.start_analysis();
+        s.start_mux(false);
+        assert_eq!(s.phase, Phase::Idle);
+        assert!(!s.can_analyze() && !s.can_mux());
+    }
+
+    #[test]
+    fn a_donor_without_ticks_takes_no_part() {
+        let mut s = session();
+        s.add_files(vec!["/m/target.mkv".into(), "/m/de.mp4".into()]);
+        s.donors[0].audio = vec![false];
+        assert!(!s.donors[0].ticked());
+        s.donors[0].subs = vec![true];
+        assert!(s.donors[0].ticked());
+    }
+
+    #[test]
+    fn removing_a_donor_returns_to_the_sources_step() {
+        let mut s = session();
+        s.add_files(vec!["/m/target.mkv".into(), "/m/de.mp4".into(), "/m/fr.mp4".into()]);
+        s.step = Step::Output;
+        s.remove_donor(0);
+        assert_eq!(s.donors.len(), 1);
+        assert_eq!(s.step, Step::Sources);
+    }
+
+    #[test]
+    fn nudges_go_to_the_dub_or_one_segment() {
+        let mut d = Donor::new("/m/de.mp4".into());
+        d.nudge(None, 10.0);
+        d.nudge(Some(2), -20.0);
+        assert_eq!(d.nudge_of(None), 10.0);
+        assert_eq!(d.segment_nudges_ms, vec![0.0, 0.0, -20.0]);
+        d.reset_nudge(Some(2));
+        assert_eq!(d.nudge_of(Some(2)), 0.0);
+    }
+}

@@ -17,6 +17,7 @@ pub mod probe;
 pub mod progress;
 pub mod rational;
 pub mod report;
+pub mod session;
 pub mod tools;
 pub mod verify;
 pub mod video;

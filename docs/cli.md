@@ -2,7 +2,7 @@
 
 ```
 driftless                          # terminal UI (same as `driftless tui`)
-driftless tui     [TARGET] [DONOR]
+driftless tui     [TARGET] [DONOR...]
 driftless analyze TARGET DONOR... [analysis] [tracks] [--json]
 driftless mux     TARGET DONOR... [analysis] [tracks] [--threshold-ms 40] [--keep-failed] [--force]
                                   [--integrity] [--report FILE]
@@ -84,23 +84,34 @@ code 2 if any pair failed verification, 1 if any errored. `--report FILE` writes
 
 ## tui
 
-Files and options on top, the offset chart (live during analysis and verification) and the plan
-or result on the right, progress and log at the bottom.
+The GUI's flow in a terminal (at least 100×28, true colour): the step strip on top (Sources →
+Analysis → Output and verify), the step panel on the left, a playhead strip where the GUI has its
+player (the segment under the playhead per donor, the spot to check there, the nudge), and the
+timeline below it (target audio, a lane per donor with segment edges and filled gaps, the drift
+viewer in braille; after a mux the verification). Files come as arguments (target first), from the
+folder browser (`a`), or pasted or dropped onto the terminal. Settings persist in the config folder
+(`driftless/tui.json`). No playback: listening happens in the GUI or a player.
 
 | Key | Action |
 |-----|--------|
-| Tab / Shift+Tab, ↑ / ↓ | move between fields |
-| typing, Backspace, Ctrl+U | edit text fields |
-| Enter on an empty path, F2 | browse (folders and media files only; the output field picks a folder) |
-| Enter / Space / ◂ ▸ | toggle or cycle (codec, default track, single offset, fill gaps) |
-| F5 | analyze |
-| F6 | mux + verify, after a confirmation |
-| F3 | chart: deviation from a single offset (ms) / raw offset curve (s) |
-| Esc | cancel the running step |
-| F1 | help |
-| Ctrl+Q | quit (cancels first) |
+| F2 F3 F4 | steps (each once its inputs exist) |
+| F5 / F6 | analyze / mux + verify (asks before replacing a file) |
+| ↑ ↓, Tab, PgUp PgDn Home End | move between rows |
+| Enter / Space | open, edit, go to a spot / tick, toggle, cycle, choose the default track |
+| a, Del | add a file / remove the file under the cursor |
+| m | the analysis measures this audio track (again: automatic) |
+| ← → (Shift: 1 s), `,` `.` | move the playhead 5 s / 1 s |
+| `[` `]` | previous / next spot to check |
+| z x w | zoom in, out, whole film |
+| `-` `+` `0`, s, d | nudge what the strip shows by 10 ms, reset; whole dub or the segment at the playhead; next donor |
+| l, t, o, c | language, title of an output track; more options; every check |
+| Esc | cancel the running job, close a popup, stop editing |
+| F8 / L, F1 / ? | log, keys |
+| q, Ctrl+Q | quit (cancels a running job first) |
 
-Option changes after an analysis re-plan instantly; only a new file or dub track needs F5 again.
+The mouse does the same: clicks on rows, buttons, steps, key chips and the strip's controls; in the
+timeline a click moves the playhead, a drag pans, the wheel zooms; the wheel scrolls the panel.
+Moving the cursor onto a nudge row points the strip at that donor or segment.
 
 ## Exit codes
 

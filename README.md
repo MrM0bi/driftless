@@ -37,7 +37,7 @@ in the built-in player (target picture with the dub, the original audio, or both
 the output's default track and *Mux + verify*.
 
 ```
-driftless                                 # terminal UI: pick files, live offset plot, confirm, mux
+driftless                                 # terminal UI: the GUI's steps and timeline, keys and mouse
 driftless analyze TARGET DONOR            # read-only: candidates, offset curve, segments, plan
 driftless analyze TARGET DONOR --json     # the same, machine-readable
 driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--codec auto] [--default] [--report report.json]

@@ -3,9 +3,12 @@
 ## Unit tests
 
 `cargo test`: synthetic signals only (correlation, warping, fitting, segmentation, routing, filter
-strings, language codes, ffprobe parsing) and TUI rendering/key handling on ratatui's
-`TestBackend`, and GUI state (file drops, option mapping, guards) on a headless egui context. No
+strings, language codes, ffprobe parsing), the shared session (file roles, guards, nudges), TUI
+rendering, keys and clicks on ratatui's `TestBackend`, and GUI state on a headless egui context. No
 media, no ffmpeg needed.
+
+The real TUI can be driven in tmux (`tmux new -d -x 150 -y 46 driftless tui …`, `send-keys`, and
+SGR mouse sequences via `send-keys -l`), its screen read with `capture-pane -p` (`-e` for colours).
 
 ## Real-media regression
 

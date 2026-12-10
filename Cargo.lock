@@ -837,6 +837,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "dirs",
  "driftless-core",
  "ratatui",
  "serde_json",

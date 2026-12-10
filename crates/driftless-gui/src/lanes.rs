@@ -2,9 +2,8 @@
 //! target, and the target's audio level (the analysis envelope, from the cache once analyzed).
 
 use driftless_core::Tools;
-use driftless_core::decode;
 use driftless_core::probe::MediaInfo;
-use driftless_core::progress::Silent;
+use driftless_core::session;
 use eframe::egui;
 use std::io::Read;
 use std::sync::Arc;
@@ -95,9 +94,8 @@ impl Lanes {
         let (tx, rx) = channel();
         let (tools, t) = (tools.clone(), t.clone());
         std::thread::spawn(move || {
-            let cache = decode::default_cache_dir();
-            if let Ok(env) = decode::envelope(&tools, &t.path, track, t.duration, cache.as_deref(), &Silent) {
-                let _ = tx.send(level_points(&env.data));
+            if let Some((v, _)) = session::level(&tools, &t, track, LEVEL_POINTS) {
+                let _ = tx.send(v);
             }
         });
         self.level_rx = Some(rx);
@@ -110,11 +108,9 @@ impl Lanes {
         let tools = tools.clone();
         self.donor_levels.clear();
         std::thread::spawn(move || {
-            let cache = decode::default_cache_dir();
             for (i, d, track) in jobs {
-                if let Ok(env) = decode::envelope(&tools, &d.path, track, d.duration, cache.as_deref(), &Silent) {
-                    let dur = env.duration();
-                    if tx.send((i, level_points(&env.data), dur)).is_err() {
+                if let Some((v, dur)) = session::level(&tools, &d, track, LEVEL_POINTS) {
+                    if tx.send((i, v, dur)).is_err() {
                         break;
                     }
                 }
@@ -153,19 +149,4 @@ impl Lanes {
         }
         pending
     }
-}
-
-/// Peak level per point, scaled between the 5th and 99.5th percentile.
-fn level_points(env: &[f32]) -> Vec<f32> {
-    if env.is_empty() {
-        return vec![];
-    }
-    let per = env.len().div_ceil(LEVEL_POINTS).max(1);
-    let peaks: Vec<f32> = env.chunks(per).map(|c| c.iter().copied().fold(f32::MIN, f32::max)).collect();
-    let mut sorted = peaks.clone();
-    sorted.sort_by(f32::total_cmp);
-    let lo = sorted[(sorted.len() as f32 * 0.05) as usize];
-    let hi = sorted[((sorted.len() as f32 * 0.995) as usize).min(sorted.len() - 1)];
-    let span = (hi - lo).max(1e-6);
-    peaks.iter().map(|x| ((x - lo) / span).clamp(0.0, 1.0)).collect()
 }

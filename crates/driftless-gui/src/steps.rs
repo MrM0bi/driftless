@@ -305,20 +305,11 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
     // Donors.
     let mut remove = None;
     let mut pick_donor_ref: Option<(usize, Option<usize>)> = None;
-    let target_ref_lang = app
-        .effective_target_ref()
-        .and_then(|k| app.target_info().and_then(|t| t.audio.get(k)).and_then(|a| a.language.clone()));
     for i in 0..app.donors.len() {
         let target = app.target_info().cloned();
-        let d = &mut app.donors[i];
         // The donor track the analysis correlates: pinned, measured, or what the core will pick.
-        let donor_ref = d.ref_track.or_else(|| d.analysis.as_ref().map(|a| a.donor.track)).or_else(|| {
-            let m = d.src.ok()?;
-            target_ref_lang
-                .as_ref()
-                .and_then(|l| m.audio.iter().find(|a| a.language.as_ref() == Some(l)).map(|a| a.order))
-                .or_else(|| d.audio.iter().position(|x| *x))
-        });
+        let donor_ref = app.effective_donor_ref(i);
+        let d = &mut app.s.donors[i];
         let donor_pinned = d.ref_track;
         let name = d.src.name();
         let info = d.src.info.clone();

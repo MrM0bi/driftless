@@ -32,7 +32,8 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
 - The core is UI-agnostic: progress (stages, fractions, live probes) and cancellation go through the
   `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
   interface; tests assert on it). `Plan::build`, `pipeline::mux_and_verify` and the text summaries
-  (`report`) are shared by all front ends, so cleanup rules and wording live in one place.
+  (`report`) are shared by all front ends, so cleanup rules and wording live in one place; the GUI
+  and the TUI share their model too (`session`: files, ticks, jobs, spots to check, drift data).
 - Model: `target_time = donor_time / speed + offset(segment)`. Speeds are exact rationals when they
   match a known film/video conversion.
 

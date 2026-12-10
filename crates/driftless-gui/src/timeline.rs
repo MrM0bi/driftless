@@ -75,11 +75,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                     .selected_text(format!("Offsets of D{}", app.focus_donor + 1))
                     .show_ui(ui, |ui| {
                         for &i in &lanes {
-                            ui.selectable_value(
-                                &mut app.focus_donor,
-                                i,
-                                format!("D{} {}", i + 1, app.donors[i].src.name()),
-                            );
+                            let name = format!("D{} {}", i + 1, app.donors[i].src.name());
+                            ui.selectable_value(&mut app.s.focus_donor, i, name);
                         }
                     });
             }
@@ -534,18 +531,8 @@ fn legend(ui: &mut egui::Ui) {
 
 fn hover_text(app: &App, t: f64) -> String {
     let mut s = hms(t);
-    for &i in &app.active_donors() {
-        let Some(a) = &app.donors[i].analysis else { continue };
-        if let Some(g) = a.gaps.iter().find(|g| t >= g.start && t < g.end) {
-            let kind = match g.kind {
-                GapKind::Lead => "before the dub starts",
-                GapKind::Cut => "scene the donor lacks",
-                GapKind::Tail => "after the dub ends",
-            };
-            s.push_str(&format!("\nD{}: original audio ({kind})", i + 1));
-        } else if let Some(seg) = a.segments.iter().find(|x| t >= x.start && t < x.end) {
-            s.push_str(&format!("\nD{}: offset {:+.3} s", i + 1, seg.offset));
-        }
+    for (i, what) in app.describe_at(t) {
+        s.push_str(&format!("\nD{}: {what}", i + 1));
     }
     s
 }
@@ -556,40 +543,7 @@ fn offsets(app: &App, p: &egui::Painter, m: &Map, r: Rect, _dur: f64) {
     let lane = Rect::from_min_max(pos2(m.x0, r.top() + 10.0), pos2(m.x0 + m.w, r.bottom() - 10.0));
     let i = app.focus_donor;
     let analysis = app.donors.get(i).and_then(|d| d.analysis.as_ref());
-    // Before: the donor's offsets per probe (deviation from one offset) and the planned levels.
-    type Points = Vec<(f64, f64)>;
-    type Levels = Vec<(f64, f64, f64)>;
-    // Levels from the plan when there is one: nudges move them at once.
-    let plan = app.plan_ok().and_then(|pl| app.plan_donors.iter().position(|&k| k == i).map(|k| &pl.donors[k]));
-    let (before, levels): (Points, Levels) = match analysis {
-        Some(a) => (
-            a.probes.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
-            match plan {
-                Some(dp) if dp.segments.len() == a.segments.len() => dp
-                    .segments
-                    .iter()
-                    .zip(&a.segments)
-                    .map(|(ps, s)| (s.start, s.end, (ps.offset - a.offset) * 1000.0))
-                    .collect(),
-                Some(dp) => {
-                    let end = a.segments.last().map(|s| s.end).unwrap_or(0.0);
-                    dp.segments.iter().map(|ps| (ps.start, end, (ps.offset - a.offset) * 1000.0)).collect()
-                }
-                None => a.segments.iter().map(|s| (s.start, s.end, (s.offset - a.offset) * 1000.0)).collect(),
-            },
-        ),
-        None => (
-            app.live
-                .iter()
-                .filter(|(d, x)| *d == i && x.confident)
-                .map(|(_, x)| (x.target_time, x.residual * 1000.0))
-                .collect(),
-            vec![],
-        ),
-    };
-    // After: the verification's deviation of the written tracks from the target (should hug 0).
-    let after: Vec<(f64, f64)> =
-        app.verify_live.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect();
+    let driftless_core::session::Drift { before, levels, after } = app.drift(i);
 
     let tx = |y: f32, text: &str, size: f32, c: Color32| {
         p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, text, FontId::proportional(size), c);
@@ -735,37 +689,7 @@ fn offsets(app: &App, p: &egui::Painter, m: &Map, r: Rect, _dur: f64) {
     dots(&after, theme::GOOD, 2.2);
 }
 
-/// Drift viewer range in ms: the user's (Shift/Alt+scroll) or fitted to the central 80 % of the
-/// measurements, so edit steps stay visible next to outliers and a short level far away
-/// (Southpaw's credits are 6 % of the probes, 6.8 s off).
+/// Drift viewer range in ms: the user's (Shift/Alt+scroll) or fitted by the session.
 fn drift_range(app: &App) -> (f64, f64) {
-    if let Some(r) = app.drift_y {
-        return r;
-    }
-    let i = app.focus_donor;
-    let mut ys: Vec<f64> = match app.donors.get(i).and_then(|d| d.analysis.as_ref()) {
-        Some(a) => a.probes.iter().filter(|x| x.confident).map(|x| x.residual * 1000.0).collect(),
-        None => app.live.iter().filter(|(d, x)| *d == i && x.confident).map(|(_, x)| x.residual * 1000.0).collect(),
-    };
-    ys.extend(app.verify_live.iter().filter(|x| x.confident).map(|x| x.residual * 1000.0));
-    ys.sort_by(f64::total_cmp);
-    if ys.is_empty() {
-        return (-50.0, 50.0);
-    }
-    let mut lo = ys[(ys.len() as f64 * 0.10) as usize].min(0.0);
-    let mut hi = ys[((ys.len() as f64 * 0.90) as usize).min(ys.len() - 1)].max(0.0);
-    // Planned levels near the measurements stay in view (a nudge must be seen to move); levels
-    // seconds away (Southpaw's credits) stay off-scale.
-    if let (Some(a), Some(dp)) = (
-        app.donors.get(i).and_then(|d| d.analysis.as_ref()),
-        app.plan_ok().and_then(|pl| app.plan_donors.iter().position(|&k| k == i).map(|k| &pl.donors[k])),
-    ) {
-        for v in dp.segments.iter().map(|s| (s.offset - a.offset) * 1000.0).filter(|v| v.abs() < 1000.0) {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    let mid = (lo + hi) / 2.0;
-    let half = ((hi - lo) * 0.6).max(40.0);
-    (mid - half, mid + half)
+    app.drift_y.unwrap_or_else(|| app.drift_fit(app.focus_donor))
 }
