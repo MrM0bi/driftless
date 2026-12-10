@@ -1,6 +1,6 @@
 //! The left panel: one step at a time (sources, analysis, output and verify).
 
-use crate::app::{App, CODECS, DefaultPick, LogKind, MUXERS, Phase, Step};
+use crate::app::{App, DefaultPick, LogKind, MUXERS, Phase, Step};
 use crate::theme::{self, icon};
 use driftless_core::lang;
 use driftless_core::plan::Kind;
@@ -616,6 +616,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut App) {
 fn output(ui: &mut egui::Ui, app: &mut App) {
     heading(ui, "Output and verify");
     let busy = app.busy();
+    let duration = app.duration();
     let Some(plan) = app.plan_ok().cloned() else {
         ui.label(RichText::new("Analyze first.").color(theme::MUTED));
         return;
@@ -725,8 +726,11 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
                     a.title.as_deref(),
                     busy,
                 );
-                ui.label(RichText::new(crate::ui::codec_word(a.codec)).color(theme::MUTED))
-                    .on_hover_text(&a.codec_reason);
+                let est = driftless_core::report::approx_size(a.est_bitrate, duration).unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("{} {est}", crate::ui::codec_word(a.codec)).trim_end()).color(theme::MUTED),
+                )
+                .on_hover_text(&a.codec_reason);
                 if default_switch(ui, effective == DefaultPick::Donor(i, a.track)) {
                     default_pick = DefaultPick::Donor(i, a.track);
                 }
@@ -778,6 +782,29 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
         replan = true;
     }
 
+    if !app.codec_choices.is_empty() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Audio format").on_hover_text(
+                "Format of the added audio. auto: copy the donor's packets when nothing is stretched, spliced or \
+                 filled, else FLAC (lossless: 16 bit from lossy dubs, 24 bit from lossless ones; large). AAC, AC3, E-AC3 and Opus are lossy and much smaller.",
+            );
+            let before = app.settings.codec;
+            let current = app.codec_choices.get(app.settings.codec).cloned();
+            let text = current.map(|c| format!("{}  {}", c.label, c.size())).unwrap_or_default();
+            egui::ComboBox::from_id_salt("codec").selected_text(text.trim_end()).width(220.0).show_ui(ui, |ui| {
+                for (k, c) in app.codec_choices.clone().iter().enumerate() {
+                    let label = format!("{}  {}", c.label, c.size());
+                    ui.add_enabled_ui(c.possible, |ui| {
+                        ui.selectable_value(&mut app.s.settings.codec, k, label.trim_end())
+                            .on_disabled_hover_text("Only when the dub needs no stretch, splice or fill");
+                    });
+                }
+            });
+            replan |= before != app.settings.codec;
+        });
+    }
+
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         let chip = |ui: &mut egui::Ui, s: String| {
@@ -808,22 +835,16 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
     if app.more_options {
         card(ui, |ui| {
             egui::Grid::new("opts").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Codec").on_hover_text("auto: copy the donor's packets when nothing is stretched, spliced or filled, else FLAC (lossless).");
-                let before = app.settings.codec;
-                egui::ComboBox::from_id_salt("codec").selected_text(app.codec_name()).show_ui(ui, |ui| {
-                    for (k, c) in CODECS.iter().enumerate() {
-                        ui.selectable_value(&mut app.settings.codec, k, *c);
-                    }
-                });
-                replan |= before != app.settings.codec;
-                ui.end_row();
                 ui.label("Muxer").on_hover_text("auto: mkvmerge for Matroska targets when installed, else ffmpeg.");
                 let before = app.settings.muxer;
-                egui::ComboBox::from_id_salt("muxer").selected_text(MUXERS[app.settings.muxer.min(2)]).show_ui(ui, |ui| {
-                    for (k, c) in MUXERS.iter().enumerate() {
-                        ui.selectable_value(&mut app.settings.muxer, k, *c);
-                    }
-                });
+                egui::ComboBox::from_id_salt("muxer").selected_text(MUXERS[app.settings.muxer.min(2)]).show_ui(
+                    ui,
+                    |ui| {
+                        for (k, c) in MUXERS.iter().enumerate() {
+                            ui.selectable_value(&mut app.settings.muxer, k, *c);
+                        }
+                    },
+                );
                 replan |= before != app.settings.muxer;
                 ui.end_row();
                 ui.label("Verify within").on_hover_text("Passes when 90 % of the measurements are within this.");
@@ -832,7 +853,10 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
                 ui.label("Interleaving");
                 let ffmpeg = plan.muxer == driftless_core::plan::Muxer::Ffmpeg;
                 replan |= ui
-                    .add_enabled(ffmpeg, egui::Checkbox::new(&mut app.settings.strict_interleave, "Strict (-max_interleave_delta 0)"))
+                    .add_enabled(
+                        ffmpeg,
+                        egui::Checkbox::new(&mut app.settings.strict_interleave, "Strict (-max_interleave_delta 0)"),
+                    )
                     .on_hover_text(
                         "Wait for every stream when interleaving: fixes silent audio at stream joins. Applied \
                          automatically when ffmpeg warns that it forced the interleaving. (mkvmerge always interleaves \
@@ -843,7 +867,8 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
                 ui.label("Clean up");
                 ui.vertical(|ui| {
                     replan |= ui.checkbox(&mut app.drop_chapters, "Remove chapters").changed();
-                    replan |= ui.checkbox(&mut app.drop_attachments, "Remove attachments (fonts, cover images)").changed();
+                    replan |=
+                        ui.checkbox(&mut app.drop_attachments, "Remove attachments (fonts, cover images)").changed();
                 });
                 ui.end_row();
             });

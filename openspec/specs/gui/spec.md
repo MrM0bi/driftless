@@ -113,8 +113,9 @@ start playback 10 s before it.
 
 The output step SHALL show the file (name, folder, Save as on Windows), the tracks in output order
 with a "default" switch per audio track and, per track (target and added), a language combo box
-(type-to-filter, Enter picks; known languages and Undetermined) and an editable title, the muxer and threshold, more options on request (codec,
-muxer, threshold, strict interleaving, removing chapters or attachments), and Mux + verify, asking before replacing an existing file. The result SHALL show
+(type-to-filter, Enter picks; known languages and Undetermined) and an editable title, the expected
+size of each added audio track, the audio format (every codec with what the added audio would come
+to; choices the plan refuses greyed out), the muxer and threshold, more options on request (muxer, threshold, strict interleaving, removing chapters or attachments), and Mux + verify, asking before replacing an existing file. The result SHALL show
 PASS/FAIL, one line per added audio track, the fixes driftless applied and the muxer's warnings,
 the failed checks, on request every check, and before
 and after: the target's tracks and size next to the written file's (probed), removed and new tracks

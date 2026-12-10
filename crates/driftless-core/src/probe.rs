@@ -47,6 +47,8 @@ pub struct AudioStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
+    /// Bits per second, from the stream or Matroska's `BPS` statistics tag (`None` when unknown).
+    pub bit_rate: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,6 +179,12 @@ fn parse(path: &Path, v: &Value) -> Result<MediaInfo> {
                     language: s(&tags, "language").and_then(|c| lang::normalize(&c)).map(|l| l.bib.to_string()),
                     title: s(&tags, "title"),
                     default: is_flag("default"),
+                    bit_rate: ["bit_rate"]
+                        .iter()
+                        .filter_map(|k| num(st, k))
+                        .chain(["BPS", "BPS-eng"].iter().filter_map(|k| num(&tags, k)))
+                        .find(|b| *b > 0.0)
+                        .map(|b| b as u64),
                 });
             }
             Some("subtitle") => {
@@ -208,7 +216,8 @@ mod tests {
             "streams":[
               {"index":0,"codec_type":"video","codec_name":"hevc","r_frame_rate":"24000/1001","width":3840,"height":2160},
               {"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"sample_rate":"48000",
-               "channel_layout":"5.1(side)","tags":{"language":"deu"},"disposition":{"default":1}},
+               "channel_layout":"5.1(side)","tags":{"language":"deu","BPS-eng":"640000"},"disposition":{"default":1}},
+              {"index":3,"codec_type":"audio","codec_name":"aac","channels":2,"bit_rate":"236203"},
               {"index":2,"codec_type":"subtitle","codec_name":"subrip"}]}"#,
         )
         .unwrap();
@@ -216,6 +225,8 @@ mod tests {
         assert_eq!(m.fps(), Some(Rational::new(24000, 1001)));
         assert_eq!(m.audio[0].language.as_deref(), Some("ger"));
         assert!(m.audio[0].default);
+        assert_eq!(m.audio[0].bit_rate, Some(640_000));
+        assert_eq!(m.audio[1].bit_rate, Some(236_203));
         assert_eq!(m.subtitles.len(), 1);
     }
 }

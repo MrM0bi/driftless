@@ -29,7 +29,7 @@ or `s` and the 0-based position among that file's tracks of the kind.
 | `--keep-subs` | `all` | target subtitle tracks to keep |
 | `--lang L` | track tag, else guessed from the donor file name | `ger` for every added audio track, `D1:a0=ger` / `D2:s0=fre` for one added track, `T:a0=eng` to retag a kept target track; `und` = undetermined. Any ISO 639 form or English name; stored as 639-2/B |
 | `--title T` | source title, else the language name | same forms as `--lang` (target tracks too) |
-| `--codec C` | `auto` | added audio: `auto` copies the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
+| `--codec C` | `auto` | added audio: `auto` copies the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC (lossless: 16 bit from a lossy donor, about 0.4 GB per stereo dub over a film; 24 bit from TrueHD, DTS, FLAC or PCM; the plan shows each track's expected size). Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
 | `--bitrate B` | ~96k per channel | lossy codecs only |
 | `--sample-rate N` | 48000 | re-encoded tracks; `0` keeps the donor's (Opus is always 48 kHz) |
 | `--default [TRACK]` | target flags kept | without a value: the first added audio track becomes default; or name one (`D1:a0`, `T:a1`). Only default flags change |
@@ -131,6 +131,6 @@ Moving the cursor onto a nudge row points the strip at that donor or segment.
 `last_probe`), `analyses[].gaps[]` (`start`, `end`, `kind` lead/cut/tail, `uncertainty`,
 `by_video`), `analyses[].fill_gain_db`, `analyses[].probes[]` (`donor_time`, `target_time`,
 `offset`, `residual`, `segment_residual`, `r`, `confident`); `plan.target_audio`,
-`plan.target_subs`, `plan.donors[]` (`speed`, `segments`, `gaps`, `audio[]` with `codec` and
-`codec_reason`, `subs[]`), `plan.muxer`; `verification.checks[]`, `verification.tracks[]` (per added
+`plan.target_subs`, `plan.donors[]` (`speed`, `segments`, `gaps`, `audio[]` with `codec`,
+`codec_reason` and `est_bitrate`, `subs[]`), `plan.muxer`; `verification.checks[]`, `verification.tracks[]` (per added
 audio track: `stats`, `worst`, `probes`).

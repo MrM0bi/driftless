@@ -9,7 +9,13 @@
 | 4 | Windows GUI (egui/eframe, single .exe): files by dialog or drop, live offset plot with segments and gaps, options and nudge, confirm, verification view, cancel | done |
 | 5 | several donors into one output with track selection (target audio/subtitles kept, donor audio/subtitles added; subtitles retimed), mkvmerge backend, interleave check, cut scenes placed by the picture, batch mode, release automation | done |
 | 6 | GUI redesign: steps (sources → analysis → output), per-track ticks for several donors, spots to check, timeline lanes, built-in player (picture + dub/original/alternating, nudge, loop) | done |
-| 7 | TUI derived from the new GUI | next |
+| 7 | TUI derived from the new GUI | done |
+| 8 | expected size per added audio track, audio format visible in GUI and TUI | in progress |
+| 9 | `driftless TARGET DONOR...` muxes directly (no subcommand), clearer help with examples | next |
+| 10 | MCP server for AI agents (`driftless mcp`: probe, analyze, plan, mux + verify as jobs) | planned |
+| 11 | GUI on Linux (file dialogs, show in folder, release build); macOS later | planned |
+| 12 | batch queue in the GUI and TUI (the CLI has `batch`) | planned |
+| 13 | movie frames in the TUI on terminals with image support (kitty protocol, sixel) | planned |
 
 ## Merged from the surveyed tools
 

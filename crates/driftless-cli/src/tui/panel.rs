@@ -897,7 +897,15 @@ fn output(p: &mut P, app: &App) {
     for (k, dp) in plan.donors.iter().enumerate() {
         let i = s.plan_donors[k];
         for a in &dp.audio {
-            track(p, Some(i), Kind::Audio, a.track, a.language.clone(), codec_word(a.codec).to_string());
+            let est = driftless_core::report::approx_size(a.est_bitrate, s.duration()).unwrap_or_default();
+            track(
+                p,
+                Some(i),
+                Kind::Audio,
+                a.track,
+                a.language.clone(),
+                format!("{} {est}", codec_word(a.codec)).trim_end().into(),
+            );
         }
     }
     if let Some(t) = t {
@@ -914,6 +922,24 @@ fn output(p: &mut P, app: &App) {
     }
 
     p.blank();
+    if let Some(c) = s.codec_choices.get(s.settings.codec) {
+        let smaller = s
+            .codec_choices
+            .iter()
+            .filter(|o| o.possible)
+            .filter_map(|o| o.bytes)
+            .min()
+            .is_some_and(|m| c.bytes.is_some_and(|b| m * 2 < b));
+        p.row(
+            vec![
+                seg("Audio format ", fg(theme::MUTED)),
+                seg(format!("‹ {} ›", c.label), fg(theme::TEXT)),
+                seg(format!(" {}", c.size()), fg(theme::FAINT)),
+            ],
+            vec![seg(if smaller { "Space: smaller" } else { "Space" }, fg(theme::FAINT))],
+            Some(Item::Codec),
+        );
+    }
     let muxer = if plan.muxer == Muxer::Mkvmerge { "mkvmerge" } else { "ffmpeg" };
     let mut opts = format!("Muxer {muxer} · verify within {:.0} ms", s.settings.threshold_ms);
     if plan.tweaks.drop_chapters {
@@ -930,12 +956,6 @@ fn output(p: &mut P, app: &App) {
     if app.more_options {
         let line = theme::LINE;
         p.card_top(vec![seg("more options", fg(theme::MUTED))], vec![], line, None);
-        p.card_row(
-            vec![seg("Codec      ", fg(theme::MUTED)), seg(format!("‹ {} ›", s.codec_name()), fg(theme::TEXT))],
-            vec![seg("Space cycles", fg(theme::FAINT))],
-            Some(Item::Codec),
-            line,
-        );
         p.card_row(
             vec![seg("Muxer      ", fg(theme::MUTED)), seg(format!("‹ {} ›", s.muxer_name()), fg(theme::TEXT))],
             vec![seg(short_dir(&plan.muxer_reason, 24), fg(theme::FAINT))],

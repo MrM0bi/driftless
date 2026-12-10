@@ -18,6 +18,51 @@ use std::time::{Duration, Instant};
 pub const CODECS: [&str; 7] = ["auto", "copy", "flac", "aac", "ac3", "eac3", "opus"];
 pub const MUXERS: [&str; 3] = ["auto", "ffmpeg", "mkvmerge"];
 
+/// One entry of the audio format choice: what it becomes and how big the added audio gets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodecChoice {
+    pub name: &'static str,
+    /// `auto (FLAC)`, `E-AC3 640k`, `copy`.
+    pub label: String,
+    /// Added audio over the film (`None` when a rate is unknown).
+    pub bytes: Option<u64>,
+    /// `false` when the plan refuses it (copy where the dub must be re-rendered).
+    pub possible: bool,
+}
+
+impl CodecChoice {
+    fn new(name: &'static str, p: &Plan, duration: f64) -> Self {
+        let tracks: Vec<&crate::plan::NewAudio> = p.donors.iter().flat_map(|d| &d.audio).collect();
+        let mut words: Vec<&str> = vec![];
+        for a in &tracks {
+            if !words.contains(&a.codec.word()) {
+                words.push(a.codec.word());
+            }
+        }
+        let label = if name == "auto" {
+            if words.is_empty() { "auto".into() } else { format!("auto ({})", words.join(", ")) }
+        } else {
+            let mut rates: Vec<&str> = vec![];
+            for r in tracks.iter().filter_map(|a| a.bitrate.as_deref()) {
+                if !rates.contains(&r) {
+                    rates.push(r);
+                }
+            }
+            match (Codec::parse(name), rates.as_slice()) {
+                (Some(c @ (Codec::Aac | Codec::Ac3 | Codec::Eac3 | Codec::Opus)), [r]) => format!("{} {r}", c.word()),
+                (Some(c), _) => c.word().to_string(),
+                (None, _) => name.to_string(),
+            }
+        };
+        CodecChoice { name, label, bytes: p.added_audio_bytes(duration), possible: true }
+    }
+
+    /// `≈ 950 MB` (empty when unknown).
+    pub fn size(&self) -> String {
+        self.bytes.map(|b| format!("≈ {}", report::size(b))).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     Sources,
@@ -261,6 +306,8 @@ pub struct Session {
     pub plan: Option<Result<Plan, String>>,
     /// Session donor index of each `plan.donors[i]`.
     pub plan_donors: Vec<usize>,
+    /// Per entry of [`CODECS`]: what the added audio would come to with that choice.
+    pub codec_choices: Vec<CodecChoice>,
     pub result: Option<MuxResult>,
     /// Output path typed or chosen; empty = the plan's default.
     pub output: String,
@@ -303,6 +350,7 @@ impl Session {
             verify_live: vec![],
             plan: None,
             plan_donors: vec![],
+            codec_choices: vec![],
             result: None,
             output: String::new(),
             default_audio: DefaultPick::Keep,
@@ -439,6 +487,7 @@ impl Session {
     fn invalidate_plan(&mut self) {
         self.output_info = None;
         self.plan = None;
+        self.codec_choices.clear();
         self.plan_donors.clear();
         self.result = None;
         self.verify_live.clear();
@@ -683,6 +732,7 @@ impl Session {
         let Some(t) = self.target_info().cloned() else { return };
         if !self.analyzed() {
             self.plan = None;
+            self.codec_choices.clear();
             self.plan_donors.clear();
             return;
         }
@@ -690,6 +740,16 @@ impl Session {
         let pairs: Vec<(&Analysis, &MediaInfo)> = used
             .iter()
             .map(|&i| (self.donors[i].analysis.as_ref().unwrap(), self.donors[i].src.ok().unwrap()))
+            .collect();
+        self.codec_choices = CODECS
+            .iter()
+            .map(|name| {
+                let o = PlanOptions { codec: Codec::parse(name), ..o.clone() };
+                match Plan::build(&t, &pairs, &o) {
+                    Ok(p) => CodecChoice::new(name, &p, t.duration),
+                    Err(_) => CodecChoice { name, label: name.to_string(), bytes: None, possible: false },
+                }
+            })
             .collect();
         self.plan = Some(Plan::build(&t, &pairs, &o).map_err(|e| format!("{e:#}")));
         self.plan_donors = used;

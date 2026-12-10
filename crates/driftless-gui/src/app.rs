@@ -5,7 +5,7 @@ use crate::lanes::Lanes;
 use crate::player::{self, Listen, Player};
 use driftless_core::Tools;
 use driftless_core::probe::MediaInfo;
-pub use driftless_core::session::{CODECS, DefaultPick, LogKind, MUXERS, Phase, Session, Settings, Step, Update};
+pub use driftless_core::session::{DefaultPick, LogKind, MUXERS, Phase, Session, Settings, Step, Update};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;

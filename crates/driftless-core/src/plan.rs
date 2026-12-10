@@ -110,6 +110,60 @@ impl Codec {
             _ => None,
         }
     }
+
+    /// How the codec is called in the front ends.
+    pub fn word(self) -> &'static str {
+        match self {
+            Codec::Copy => "copy",
+            Codec::Flac => "FLAC",
+            Codec::Aac => "AAC",
+            Codec::Ac3 => "AC3",
+            Codec::Eac3 => "E-AC3",
+            Codec::Opus => "Opus",
+        }
+    }
+
+    /// Expected bits per second of a track in this codec. Lossy codecs: the bitrate (`640k`).
+    /// FLAC (`bits` 16 or 24), measured on a decoded stereo dub at 48 kHz: 16 bit 425 kbit/s
+    /// (28 % of PCM), 24 bit 1055 kbit/s (46 %). Copy: the donor's own rate, when the file states it.
+    pub fn estimated_bitrate(
+        self,
+        channels: u32,
+        sample_rate: u32,
+        bits: u32,
+        bitrate: Option<&str>,
+        donor_bit_rate: Option<u64>,
+    ) -> Option<u64> {
+        match self {
+            Codec::Copy => donor_bit_rate,
+            Codec::Flac => {
+                let ratio = if bits > 16 { 0.46 } else { 0.28 };
+                Some((sample_rate as f64 * bits as f64 * channels.max(1) as f64 * ratio) as u64)
+            }
+            c => bitrate
+                .and_then(parse_bitrate)
+                .or_else(|| c.default_bitrate(channels.min(6)).as_deref().and_then(parse_bitrate)),
+        }
+    }
+}
+
+/// `640k`, `1.5M` or `192000` in bits per second.
+pub fn parse_bitrate(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mul) = match s.char_indices().last()? {
+        (i, 'k' | 'K') => (&s[..i], 1e3),
+        (i, 'm' | 'M') => (&s[..i], 1e6),
+        _ => (s, 1.0),
+    };
+    num.parse::<f64>().ok().filter(|v| *v > 0.0).map(|v| (v * mul) as u64)
+}
+
+/// Bit depth for a FLAC track made from a donor in `codec`: 16 for lossy sources (they hold
+/// nothing below that, and 24-bit FLAC of a decoded dub is 2.5 times larger), 24 for lossless
+/// ones (DTS too: it may be DTS-HD MA).
+pub fn flac_bits(codec: &str) -> u32 {
+    const LOSSLESS: &[&str] = &["flac", "truehd", "mlp", "alac", "wavpack", "tta", "dts", "ape"];
+    if LOSSLESS.contains(&codec) || codec.starts_with("pcm_") { 24 } else { 16 }
 }
 
 /// Donor codecs Matroska takes by stream copy.
@@ -294,6 +348,16 @@ pub struct NewAudio {
     pub sample_rate: u32,
     pub channels: u32,
     pub default: bool,
+    /// Bit depth of a FLAC track (16 or 24; ignored for other codecs).
+    #[serde(default = "default_bits")]
+    pub bits: u32,
+    /// Expected bits per second (`None` when unknown: a copied track whose file states no rate).
+    #[serde(default)]
+    pub est_bitrate: Option<u64>,
+}
+
+fn default_bits() -> u32 {
+    24
 }
 
 /// An added subtitle track, retimed onto the target timeline.
@@ -425,6 +489,15 @@ impl Plan {
     }
 
     /// Build the plan from one analysis per donor.
+    /// Expected size of the added audio tracks over `duration` seconds (`None` when a rate is unknown).
+    pub fn added_audio_bytes(&self, duration: f64) -> Option<u64> {
+        self.donors
+            .iter()
+            .flat_map(|d| &d.audio)
+            .map(|a| a.est_bitrate.map(|b| (b as f64 * duration / 8.0) as u64))
+            .sum()
+    }
+
     pub fn build(
         target: &crate::MediaInfo,
         donors: &[(&crate::Analysis, &crate::MediaInfo)],
@@ -654,6 +727,8 @@ fn donor_plan(
             (_, Some(r)) => r,
         };
         let bitrate = o.bitrate.clone().or_else(|| codec.default_bitrate(ds.channels.min(6)));
+        let bits = flac_bits(&ds.codec);
+        let est_bitrate = codec.estimated_bitrate(ds.channels, sample_rate, bits, bitrate.as_deref(), ds.bit_rate);
         audio.push(NewAudio {
             track: t,
             language: lang.map(|l| l.bib.to_string()),
@@ -664,6 +739,8 @@ fn donor_plan(
             sample_rate,
             channels: ds.channels,
             default: false,
+            bits,
+            est_bitrate,
         });
     }
     let mut subs = Vec::new();
@@ -697,6 +774,27 @@ fn donor_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimates_track_rates() {
+        assert_eq!(parse_bitrate("640k"), Some(640_000));
+        assert_eq!(parse_bitrate("1.5M"), Some(1_500_000));
+        assert_eq!(parse_bitrate("192000"), Some(192_000));
+        assert_eq!(parse_bitrate("k"), None);
+        // FLAC of a 48 kHz stereo dub, measured: 1055 kbit/s at 24 bit, 425 kbit/s at 16 bit.
+        let f24 = Codec::Flac.estimated_bitrate(2, 48_000, 24, None, None).unwrap();
+        assert!((1_000_000..1_100_000).contains(&f24), "{f24}");
+        let f16 = Codec::Flac.estimated_bitrate(2, 48_000, 16, None, None).unwrap();
+        assert!((400_000..450_000).contains(&f16), "{f16}");
+        assert_eq!(Codec::Eac3.estimated_bitrate(6, 48_000, 16, Some("640k"), None), Some(640_000));
+        assert_eq!(Codec::Ac3.estimated_bitrate(2, 48_000, 16, None, None), Some(192_000));
+        assert_eq!(Codec::Copy.estimated_bitrate(2, 48_000, 16, None, Some(236_203)), Some(236_203));
+        assert_eq!(Codec::Copy.estimated_bitrate(2, 48_000, 16, None, None), None);
+        assert_eq!(flac_bits("aac"), 16);
+        assert_eq!(flac_bits("eac3"), 16);
+        assert_eq!(flac_bits("truehd"), 24);
+        assert_eq!(flac_bits("pcm_s24le"), 24);
+    }
 
     #[test]
     fn parses_track_ids_and_lists() {

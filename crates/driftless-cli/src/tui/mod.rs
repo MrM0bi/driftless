@@ -564,7 +564,13 @@ impl App {
             Item::Strict => self.s.settings.strict_interleave = !self.s.settings.strict_interleave,
             Item::DropChapters => self.s.drop_chapters = !self.s.drop_chapters,
             Item::DropAttachments => self.s.drop_attachments = !self.s.drop_attachments,
-            Item::Codec => self.s.settings.codec = (self.s.settings.codec + 1) % session::CODECS.len(),
+            Item::Codec => {
+                // Next choice the plan accepts (copy only works when nothing is re-rendered).
+                let n = session::CODECS.len();
+                let ok = |k: usize| self.s.codec_choices.get(k).is_none_or(|c| c.possible);
+                let cur = self.s.settings.codec;
+                self.s.settings.codec = (1..=n).map(|d| (cur + d) % n).find(|&k| ok(k)).unwrap_or(0);
+            }
             Item::Muxer => self.s.settings.muxer = (self.s.settings.muxer + 1) % session::MUXERS.len(),
             Item::OutTrack(d, Kind::Audio, k) => {
                 self.s.default_audio = match d {

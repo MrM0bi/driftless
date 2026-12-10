@@ -368,6 +368,10 @@ fn render_audio(
     if let Some(b) = a.bitrate.as_ref().filter(|_| a.codec != Codec::Flac) {
         enc_cmd.args(["-b:a", b]);
     }
+    if a.codec == Codec::Flac {
+        // From f32 the encoder would pick 24 bit; a lossy donor needs only 16 (2.5 times smaller).
+        enc_cmd.args(if a.bits > 16 { ["-sample_fmt", "s32"] } else { ["-sample_fmt", "s16"] });
+    }
     if matches!(a.codec, Codec::Ac3 | Codec::Eac3) && ch > 6 {
         enc_cmd.args(["-ac", "6"]);
     }

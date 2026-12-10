@@ -108,9 +108,21 @@ pub fn analysis_lines(a: &Analysis) -> Vec<String> {
     l
 }
 
+/// `950 MB`, `1.9 GB`.
+pub fn size(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1.0 { format!("{gb:.1} GB") } else { format!("{:.0} MB", bytes as f64 / 1e6) }
+}
+
+/// `≈ 950 MB` for a track of `bitrate` over `duration` seconds.
+pub fn approx_size(bitrate: Option<u64>, duration: f64) -> Option<String> {
+    bitrate.filter(|_| duration > 0.0).map(|b| format!("≈ {}", size((b as f64 * duration / 8.0) as u64)))
+}
+
 fn codec_line(a: &crate::plan::NewAudio) -> String {
     match a.codec {
         Codec::Copy => "copy".to_string(),
+        Codec::Flac => format!("flac {} Hz {} bit", a.sample_rate, a.bits),
         c => format!(
             "{} {} Hz{}",
             c.encoder().unwrap_or("?"),
@@ -173,7 +185,8 @@ pub fn plan_lines(p: &Plan, target: &MediaInfo, donors: &[MediaInfo]) -> Vec<Str
                 a.title.as_deref().map(|t| format!("\"{t}\"")).unwrap_or_default(),
                 if a.default { "  [default]" } else { "" }
             ));
-            l.push(format!("            codec {} ({})", codec_line(a), a.codec_reason));
+            let est = approx_size(a.est_bitrate, target.duration).map(|s| format!(", {s}")).unwrap_or_default();
+            l.push(format!("            codec {}{est} ({})", codec_line(a), a.codec_reason));
         }
         for s in &dp.subs {
             l.push(format!(

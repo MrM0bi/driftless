@@ -52,9 +52,12 @@ produce the same track layout; mkvmerge warnings are reported, its errors fail t
 
 With `auto` the system SHALL stream-copy the donor track (timestamps shifted by the offset) when the
 speed is 1, there is one segment, the offset is not negative and Matroska can hold the codec;
-otherwise it SHALL re-encode to FLAC. `copy`, `flac`, `aac`, `ac3`, `eac3` and `opus` SHALL be
+otherwise it SHALL re-encode to FLAC, at 16 bit from a lossy donor codec and at 24 bit from a
+lossless one (FLAC, TrueHD, DTS, PCM and the like). `copy`, `flac`, `aac`, `ac3`, `eac3` and `opus` SHALL be
 selectable; `copy` SHALL be refused when its conditions do not hold. Re-encoded tracks default to
-48 kHz.
+48 kHz. Every added audio track SHALL carry its expected rate (`est_bitrate`: lossy codecs their
+bitrate, FLAC about 28 % of PCM at 16 bit and 46 % at 24 bit, copy the donor's stated rate), and the plan text SHALL show
+the expected size over the film.
 
 #### Scenario: Same speed, positive offset
 - **WHEN** speed is 1, one segment, offset +15 ms, donor AAC
