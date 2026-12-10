@@ -18,14 +18,17 @@ common media extensions. Generated outputs are 8-16 GB; write them outside the r
 ## Architecture
 
 ```
-probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─► coarse search per speed candidate
-   ─► fine probes ─► robust fit + edit-step segments ─► Plan ─► render + mux (ffmpeg ◄─► Rust router ◄─► ffmpeg)
-   ─► verify (re-measure output vs target) ─► pass: rename / fail: delete
+per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─► coarse search per
+   speed candidate ─► fine probes ─► robust fit + edit-step segments (+ cut scenes placed by the picture)
+─► Plan (kept target tracks + per donor: map and added tracks) ─► one sidecar per added track
+   (ffmpeg ◄─► Rust router ◄─► ffmpeg; copy; retimed subtitles) ─► mux (ffmpeg -copyts or mkvmerge)
+─► verify (counts, tags, interleaving, re-measure every added audio track) ─► pass: rename / fail: delete
 ```
 
-- ffmpeg/ffprobe are **subprocesses only** (no linking; keeps Windows builds trivial). Lookup:
-  `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`, next to the executable, then PATH. Build commands via
-  `Tools::ffmpeg()` / `ffprobe()` (no console window flashes under the Windows GUI).
+- ffmpeg/ffprobe (and optional mkvmerge) are **subprocesses only** (no linking; keeps Windows builds
+  trivial). Lookup: `DRIFTLESS_FFMPEG` / `_FFPROBE` / `_MKVMERGE`, next to the executable, then PATH
+  (mkvmerge also MKVToolNix's Windows folder). Build commands via `Tools::ffmpeg()` / `ffprobe()` /
+  `tools::command` (no console window flashes under the Windows GUI).
 - The core is UI-agnostic: progress (stages, fractions, live probes) and cancellation go through the
   `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
   interface; tests assert on it). `Plan::build`, `pipeline::mux_and_verify` and the text summaries
@@ -49,6 +52,12 @@ probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cached) ─►
   21 ms AAC shift; re-measure when adding a codec.
 - **Donor audio longer than the target**: the router stops at the target's end and kills the decoder;
   its broken-pipe exit is expected, not an error.
+- **ffmpeg shifts every input to start at 0** unless `-copyts`: the final mux needs it, because the
+  sidecars already carry target-timeline timestamps (a copied track starting at +11 s, subtitles at
+  their first event). `setts` expressions need their commas escaped (`\,`), or ffmpeg splits the
+  filter list.
+- **Picture lag between releases**: container delays move a release's picture a frame or two against
+  its sound; picture matching measures that lag before comparing frames (`video.rs`).
 
 ## Build & test
 

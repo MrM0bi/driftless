@@ -1,19 +1,26 @@
-//! Locating and running the external tools (ffmpeg, ffprobe).
+//! Locating and running the external tools (ffmpeg, ffprobe; mkvmerge when installed).
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Paths of the external binaries. `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` override the PATH lookup.
+/// Paths of the external binaries. `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` / `DRIFTLESS_MKVMERGE`
+/// override the lookup.
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
+    /// Optional; used as the muxer for Matroska targets when present.
+    pub mkvmerge: Option<PathBuf>,
 }
 
 impl Tools {
     pub fn locate() -> Result<Self> {
-        Ok(Tools { ffmpeg: find("ffmpeg", "DRIFTLESS_FFMPEG")?, ffprobe: find("ffprobe", "DRIFTLESS_FFPROBE")? })
+        Ok(Tools {
+            ffmpeg: find("ffmpeg", "DRIFTLESS_FFMPEG")?,
+            ffprobe: find("ffprobe", "DRIFTLESS_FFPROBE")?,
+            mkvmerge: find("mkvmerge", "DRIFTLESS_MKVMERGE").ok().or_else(mkvtoolnix_default),
+        })
     }
 
     /// An ffmpeg command with the flags every invocation wants.
@@ -30,7 +37,7 @@ impl Tools {
 
 /// A command that opens no console window on Windows (the GUI has none, and each ffmpeg run would
 /// flash one).
-fn command(program: &Path) -> Command {
+pub fn command(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(program);
     #[cfg(windows)]
@@ -40,6 +47,18 @@ fn command(program: &Path) -> Command {
         c.creation_flags(CREATE_NO_WINDOW);
     }
     c
+}
+
+/// MKVToolNix's default install folder on Windows (it does not add itself to PATH).
+fn mkvtoolnix_default() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|d| PathBuf::from(d).join("MKVToolNix").join("mkvmerge.exe"))
+        .find(|p| p.is_file())
 }
 
 fn find(name: &str, env: &str) -> Result<PathBuf> {

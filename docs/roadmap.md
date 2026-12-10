@@ -6,7 +6,10 @@
 | 1+ | ideas merged from the surveyed tools (below) | done |
 | 2 | TUI (ratatui): file picking, progress, live offset plot, options, confirm before mux, verification view, cancel | done |
 | 3 | different edits: wide search (scenes cut or added, up to ±5 min), gap filling with original audio, two-pass step location, pruning of false levels | done |
-| 4 | Windows GUI (egui/eframe, single .exe): files by dialog or drop, live offset plot with segments and gaps, options and nudge, confirm, verification view, cancel | done (listen preview open) |
+| 4 | Windows GUI (egui/eframe, single .exe): files by dialog or drop, live offset plot with segments and gaps, options and nudge, confirm, verification view, cancel | done |
+| 5 | several donors into one output with track selection (target audio/subtitles kept, donor audio/subtitles added; subtitles retimed), mkvmerge backend, interleave check, cut scenes placed by the picture, batch mode, release automation | done |
+| 6 | GUI redesign (inspect-everything flow, track selection, built-in video + audio preview) | next |
+| 7 | TUI derived from the new GUI | open |
 
 ## Merged from the surveyed tools
 
@@ -27,17 +30,7 @@
 
 ## Open ideas
 
-- **Video-checked gaps** (EternalDub, avsync): a cut scene usually starts and ends on picture cuts
-  exactly the gap length apart; matching the donor's video (when it has one) to the target's could
-  place uncertain gaps frame-accurately. Picture-snapping small steps is wrong (J-cuts, see
-  `docs/algorithm.md`).
-- **Batch mode for seasons** (dubmux): pair files by `SxxEyy`, skip episodes that already have the
-  language, `--dry-run` pairing first.
-- **Interleave check** (remuxy, EternalDub): confirm the new track is written near its video in the
-  file (some TVs stall otherwise).
 - **Center-free analysis downmix** (remuxy): leave out the dialogue centre channel of 5.1/7.1
   references when measuring a dub against an original.
-- **mkvmerge backend** when installed.
-- **Listen preview** in the GUI (EternalDub F8/F9): play a few seconds around a splice or gap with
-  the dub over the target's audio, to judge by ear what the warnings flag.
-- **Release automation**: tagged builds that attach `driftless.exe` and `driftless-gui.exe`.
+- **Same-language donors merged**: a second donor of the same language filling scenes the first
+  lacks before falling back to the original audio.

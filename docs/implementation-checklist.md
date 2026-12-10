@@ -38,4 +38,10 @@ and apply; `openspec/changes/` is gitignored, `openspec/specs/` is the committed
 ## 5. Release (explicit request only)
 
 Conventional-commit PR titles (`feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`);
-squash merge. There is no release automation yet.
+squash merge.
+
+A release is a tag on `main` matching the workspace version: bump `version` in `Cargo.toml`, merge,
+then `git tag v0.2.0 && git push origin v0.2.0`. Woodpecker runs the checks, builds
+`driftless-<tag>-windows-x86_64.zip` and `driftless-<tag>-linux-x86_64.tar.gz`
+(`scripts/release-build.sh`) and attaches them to a GitHub release with generated notes
+(`scripts/release-publish.sh`, repository secret `github_token` with contents: write).

@@ -5,6 +5,7 @@
 //! External tools (ffmpeg, ffprobe) run as subprocesses; nothing links against ffmpeg.
 
 pub mod analyze;
+pub mod batch;
 pub mod decode;
 pub mod features;
 pub mod fit;
@@ -18,6 +19,7 @@ pub mod rational;
 pub mod report;
 pub mod tools;
 pub mod verify;
+pub mod video;
 pub mod xcorr;
 
 pub use analyze::{Analysis, AnalyzeOptions, analyze};

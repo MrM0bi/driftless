@@ -43,7 +43,7 @@ pub struct MuxResult {
 
 /// Fail early when the output exists (unless forced) or would overwrite an input.
 pub fn check_output(plan: &Plan, force: bool) -> Result<()> {
-    if plan.output == plan.target || plan.output == plan.donor {
+    if plan.inputs().contains(&plan.output.as_path()) {
         bail!("output must not be one of the input files");
     }
     if plan.output.exists() && !force {
@@ -53,33 +53,26 @@ pub fn check_output(plan: &Plan, force: bool) -> Result<()> {
 }
 
 /// Render, verify, and publish or discard. The partial file never survives an error.
+/// `donors[i]` is the probe of `plan.donors[i]`.
 pub fn mux_and_verify(
     tools: &Tools,
     plan: &Plan,
     target: &MediaInfo,
-    donor: &MediaInfo,
+    donors: &[MediaInfo],
     o: &MuxOptions,
     progress: &dyn Progress,
 ) -> Result<MuxResult> {
     check_output(plan, o.force)?;
+    if donors.len() != plan.donors.len() {
+        bail!("{} donor probes for {} donors", donors.len(), plan.donors.len());
+    }
     let partial = mux::partial_path(&plan.output);
     let result = (|| -> Result<Verification> {
-        progress.stage("muxing");
-        mux::render(tools, plan, target, donor, &partial, progress)?;
-        let mut v = verify::verify(
-            tools,
-            &partial,
-            target,
-            plan.target_ref_track,
-            target.audio.len(),
-            plan.language.as_deref(),
-            plan.nudge,
-            o.threshold_ms,
-            o.cache_dir.as_deref(),
-            progress,
-        )?;
+        mux::render(tools, plan, target, donors, &partial, progress)?;
+        let exp = verify::Expected::from_plan(plan);
+        let mut v = verify::verify(tools, &partial, target, &exp, o.threshold_ms, o.cache_dir.as_deref(), progress)?;
         if o.integrity {
-            let c = verify::integrity(tools, target, &partial, progress)?;
+            let c = verify::integrity(tools, plan, target, &partial, progress)?;
             v.pass &= c.pass;
             v.checks.push(c);
         }

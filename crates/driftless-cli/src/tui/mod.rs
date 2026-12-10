@@ -8,6 +8,7 @@ mod ui;
 use anyhow::Result;
 use driftless_core::analyze::{self, Analysis, AnalyzeOptions, Probe};
 use driftless_core::pipeline::{self, MuxOptions, MuxResult};
+use driftless_core::plan::{ALL_TRACKS, DefaultAudio, DonorOptions, Kind, TrackNames};
 use driftless_core::probe::MediaInfo;
 use driftless_core::{Codec, Event, Plan, PlanOptions, Progress, Tools, probe};
 use picker::Picker;
@@ -275,18 +276,22 @@ impl App {
             "" | "auto" => None,
             s => Some(s.parse().map_err(|_| "dub track must be a number".to_string())?),
         };
+        let language = Some(self.lang.trim()).filter(|s| !s.is_empty()).map(String::from);
+        let names = vec![(Kind::Audio, ALL_TRACKS, TrackNames { language, title: None })];
         Ok(PlanOptions {
-            dub_track,
-            language: Some(self.lang.trim()).filter(|s| !s.is_empty()).map(String::from),
-            title: None,
             output: Some(self.output.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
-            linear: self.linear,
+            donors: vec![DonorOptions {
+                audio: dub_track.map(|t| vec![t]),
+                subs: vec![],
+                names,
+                nudge: nudge / 1000.0,
+                linear: self.linear,
+            }],
             codec: Codec::parse(self.codec_name()),
-            bitrate: None,
-            sample_rate: None,
-            default: self.default,
-            nudge: nudge / 1000.0,
+            default_audio: if self.default { DefaultAudio::FirstAdded } else { DefaultAudio::Keep },
             no_fill: !self.fill,
+            mkvmerge_available: self.tools.as_ref().is_some_and(|t| t.mkvmerge.is_some()),
+            ..PlanOptions::default()
         })
     }
 
@@ -295,7 +300,7 @@ impl App {
         let (Some(a), Some(Ok(t)), Some(Ok(d))) = (&self.analysis, &self.target_info, &self.donor_info) else {
             return;
         };
-        self.plan = Some(self.plan_options().and_then(|o| Plan::build(a, t, d, &o).map_err(|e| format!("{e:#}"))));
+        self.plan = Some(self.plan_options().and_then(|o| Plan::build(t, &[(a, d)], &o).map_err(|e| format!("{e:#}"))));
         self.result = None;
     }
 
@@ -309,7 +314,10 @@ impl App {
         };
         let (t, d) = (t.clone(), d.clone());
         let opts = match self.plan_options() {
-            Ok(o) => AnalyzeOptions { dub_track: o.dub_track, ..AnalyzeOptions::default() },
+            Ok(o) => AnalyzeOptions {
+                dub_track: o.donors.first().and_then(|d| d.audio.as_ref()).and_then(|a| a.first().copied()),
+                ..AnalyzeOptions::default()
+            },
             Err(e) => return self.log(LogKind::Warn, e),
         };
         self.phase = Phase::Analyzing;
@@ -358,7 +366,7 @@ impl App {
         self.cancel = Arc::new(AtomicBool::new(false));
         let p = ChanProgress { tx: self.tx.clone(), cancel: self.cancel.clone() };
         std::thread::spawn(move || {
-            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, &d, &opts, &p) {
+            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, std::slice::from_ref(&d), &opts, &p) {
                 Ok(r) => Msg::Muxed(Box::new(r)),
                 Err(e) => Msg::Failed(format!("{e:#}")),
             };

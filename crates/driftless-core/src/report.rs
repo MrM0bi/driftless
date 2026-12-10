@@ -108,43 +108,80 @@ pub fn analysis_lines(a: &Analysis) -> Vec<String> {
     l
 }
 
-pub fn plan_lines(p: &Plan, d: &MediaInfo) -> Vec<String> {
-    let mut l = vec!["plan:".to_string()];
-    l.push(format!("  add     donor {}", d.audio[p.donor_track].describe()));
-    l.push(format!(
-        "  as      {} {}{}",
-        p.language.as_deref().unwrap_or("und (set --lang)"),
-        p.title.as_deref().map(|t| format!("\"{t}\"")).unwrap_or_default(),
-        if p.default { "  [default]" } else { "" }
-    ));
-    l.push(format!("  speed   {}", p.speed.describe()));
-    if p.segments.len() == 1 {
-        l.push(format!("  delay   {:+.3} s", p.segments[0].offset));
-    } else {
-        for s in &p.segments {
-            l.push(format!("  from {}  delay {:+.3} s", hms(s.start), s.offset));
-        }
-    }
-    if p.nudge != 0.0 {
-        l.push(format!("  nudge   {:+.0} ms (included above)", p.nudge * 1000.0));
-    }
-    let codec = match p.codec {
+fn codec_line(a: &crate::plan::NewAudio) -> String {
+    match a.codec {
         Codec::Copy => "copy".to_string(),
         c => format!(
             "{} {} Hz{}",
             c.encoder().unwrap_or("?"),
-            p.sample_rate,
-            p.bitrate.as_ref().filter(|_| c != Codec::Flac).map(|b| format!(" {b}")).unwrap_or_default()
+            a.sample_rate,
+            a.bitrate.as_ref().filter(|_| c != Codec::Flac).map(|b| format!(" {b}")).unwrap_or_default()
         ),
-    };
-    if !p.gaps.is_empty() {
-        let what = if p.fill { format!("original audio ({:+.1} dB)", p.fill_gain_db) } else { "silence".to_string() };
-        l.push(format!("  gaps    {} filled with {what}:", p.gaps.len()));
-        for g in &p.gaps {
-            l.push(format!("          {} - {}  {:?} ({:.1} s)", hms(g.start), hms(g.end), g.kind, g.end - g.start));
+    }
+}
+
+/// The plan: kept target tracks, then per donor its timeline and added tracks.
+/// `donors[i]` is the probe of `p.donors[i]`.
+pub fn plan_lines(p: &Plan, target: &MediaInfo, donors: &[MediaInfo]) -> Vec<String> {
+    let mut l = vec!["plan:".to_string()];
+    let keep = |n: usize, all: usize| if n == all { "all".to_string() } else { format!("{n} of {all}") };
+    l.push(format!(
+        "  keep    target video, audio {}, subtitles {}",
+        keep(p.target_audio.len(), target.audio.len()),
+        keep(p.target_subs.len(), target.subtitles.len())
+    ));
+    for &t in &p.target_audio {
+        let d = p.default_audio
+            == Some(crate::plan::TrackId::new(crate::plan::Source::Target, crate::plan::Kind::Audio, t));
+        l.push(format!("          audio {}{}", target.audio[t].describe(), if d { "  [default]" } else { "" }));
+    }
+    for (i, (dp, d)) in p.donors.iter().zip(donors).enumerate() {
+        l.push(format!("  donor {} {}", i + 1, d.name()));
+        l.push(format!("    speed   {}", dp.speed.describe()));
+        if dp.segments.len() == 1 {
+            l.push(format!("    delay   {:+.3} s", dp.segments[0].offset));
+        } else {
+            for s in &dp.segments {
+                l.push(format!("    from {}  delay {:+.3} s", hms(s.start), s.offset));
+            }
+        }
+        if dp.nudge != 0.0 {
+            l.push(format!("    nudge   {:+.0} ms (included above)", dp.nudge * 1000.0));
+        }
+        if !dp.gaps.is_empty() && !dp.audio.is_empty() {
+            let what =
+                if dp.fill { format!("original audio ({:+.1} dB)", dp.fill_gain_db) } else { "silence".to_string() };
+            l.push(format!("    gaps    {} filled with {what}:", dp.gaps.len()));
+            for g in &dp.gaps {
+                l.push(format!(
+                    "            {} - {}  {:?} ({:.1} s)",
+                    hms(g.start),
+                    hms(g.end),
+                    g.kind,
+                    g.end - g.start
+                ));
+            }
+        }
+        for a in &dp.audio {
+            l.push(format!(
+                "    add     audio {} as {} {}{}",
+                d.audio[a.track].describe(),
+                a.language.as_deref().unwrap_or("und (set --lang)"),
+                a.title.as_deref().map(|t| format!("\"{t}\"")).unwrap_or_default(),
+                if a.default { "  [default]" } else { "" }
+            ));
+            l.push(format!("            codec {} ({})", codec_line(a), a.codec_reason));
+        }
+        for s in &dp.subs {
+            l.push(format!(
+                "    add     subtitles {} as {}",
+                d.subtitles[s.track].describe(),
+                s.language.as_deref().unwrap_or("und")
+            ));
         }
     }
-    l.push(format!("  codec   {codec} ({})", p.codec_reason));
+    let muxer = if p.muxer == crate::plan::Muxer::Mkvmerge { "mkvmerge" } else { "ffmpeg" };
+    l.push(format!("  muxer   {muxer} ({})", p.muxer_reason));
     l.push(format!("  output  {}", p.output.display()));
     l
 }
@@ -154,10 +191,13 @@ pub fn verification_lines(v: &Verification) -> Vec<String> {
     for c in &v.checks {
         l.push(format!("  [{}] {:<14} {}", if c.pass { " ok " } else { "FAIL" }, c.name, c.detail));
     }
-    if !v.worst.is_empty() {
-        l.push("  worst probes:".into());
-        for p in &v.worst {
-            l.push(format!("    at {}  {:+.1} ms  (r {:.2})", hms(p.target_time), p.residual * 1000.0, p.r));
+    for t in &v.tracks {
+        l.push(format!("  [{}] sync {:<9} {}", if t.pass { " ok " } else { "FAIL" }, t.label, t.detail));
+        if !t.worst.is_empty() {
+            l.push("         worst probes:".into());
+            for p in t.worst.iter().take(5) {
+                l.push(format!("           at {}  {:+.1} ms  (r {:.2})", hms(p.target_time), p.residual * 1000.0, p.r));
+            }
         }
     }
     l

@@ -3,51 +3,78 @@
 ```
 driftless                          # terminal UI (same as `driftless tui`)
 driftless tui     [TARGET] [DONOR]
-driftless analyze TARGET DONOR [shared] [track] [--json]
-driftless mux     TARGET DONOR [shared] [track] [--threshold-ms 40] [--keep-failed] [--force]
-                               [--integrity] [--report FILE]
+driftless analyze TARGET DONOR... [analysis] [tracks] [--json]
+driftless mux     TARGET DONOR... [analysis] [tracks] [--threshold-ms 40] [--keep-failed] [--force]
+                                  [--integrity] [--report FILE]
+driftless batch   TARGET_DIR DONOR_DIR... [--out-dir DIR] [--dry-run] [analysis] [tracks] [mux options]
 driftless verify  OUTPUT --target TARGET [--track N] [--target-track N] [--expect-ms 0]
-                               [--threshold-ms 40] [--integrity] [--json]
+                                  [--threshold-ms 40] [--json]
 ```
 
-`TARGET` is the release whose video is kept, `DONOR` the release (or plain audio file) carrying the
-dub. Progress goes to stderr (`-q` silences it); results to stdout. Ctrl-C cancels cleanly (ffmpeg
-stopped, partial file deleted); a second Ctrl-C exits at once.
+`TARGET` is the release whose video is kept. Each `DONOR` is another release (or a plain audio file)
+carrying a dub or subtitles; every donor is analyzed against the target on its own, and everything
+goes into **one** output. Progress goes to stderr (`-q` silences it); results to stdout. Ctrl-C
+cancels cleanly (ffmpeg stopped, partial and sidecar files deleted); a second Ctrl-C exits at once.
 
-## Shared options (analyze, mux)
+## Tracks
+
+Tracks are named `T:a1` (target audio 1), `D2:s0` (subtitles 0 of the second donor): file, then `a`
+or `s` and the 0-based position among that file's tracks of the kind.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `-o, --output` | `<target stem>.<langs>.mkv` next to the target | output (always Matroska) |
+| `-a, --add D1:a0` | per donor: first audio language the target lacks | donor tracks to add (repeatable). A donor with at least one `--add` contributes exactly those tracks; subtitles only via `--add` |
+| `--keep-audio` | `all` | target audio tracks to keep: `all`, `none` or `0,2` |
+| `--keep-subs` | `all` | target subtitle tracks to keep |
+| `--lang L` | track tag, else guessed from the donor file name | `ger` for every added audio track, or `D1:a0=ger` / `D2:s0=fre` for one track. Any ISO 639 form or English name; stored as 639-2/B |
+| `--title T` | source title, else the language name | same forms as `--lang` |
+| `--codec C` | `auto` | added audio: `auto` copies the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
+| `--bitrate B` | ~96k per channel | lossy codecs only |
+| `--sample-rate N` | 48000 | re-encoded tracks; `0` keeps the donor's (Opus is always 48 kHz) |
+| `--default [TRACK]` | target flags kept | without a value: the first added audio track becomes default; or name one (`D1:a0`, `T:a1`). Only default flags change |
+| `--nudge-ms N` | 0 | manual shift on top of the measurement (positive delays): `40` for every donor, `D2=40` for one; verification expects it |
+| `--no-fill` | off | leave stretches without dub (before it starts, after it ends, scenes it lacks) silent instead of filling them with the target's original audio |
+| `--muxer M` | `auto` | `auto`: mkvmerge when installed and the target is Matroska, else ffmpeg. Also `ffmpeg`, `mkvmerge` |
+
+Subtitles of a donor are retimed with the same map as its audio (speed and every edit step);
+`mov_text` becomes SRT.
+
+## Analysis options
 
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--target-track N` | default-flagged, else first | target audio track used as reference (0-based among audio tracks) |
-| `--donor-track N` | first language the target lacks, else first untagged, else 0 | donor track to add |
 | `--ref-track N` | donor track in the target reference's language, else the dub | donor track used for analysis |
 | `--speed R` | detect | force the speed factor (`1001/1000`, `25/24`, `1.0005`) |
 | `--step S` | 10 | seconds between fine probes |
-| `--linear` | off | one offset for the whole film even when edit steps were found |
+| `--linear` | off | one offset per donor even when edit steps were found |
 | `--no-cache` | off | do not read or write cached envelopes |
-
-## Track options (analyze, mux)
-
-| Option | Default | Meaning |
-|--------|---------|---------|
-| `-o, --output` | `<target stem>.<lang>.mkv` next to the target | output (always Matroska) |
-| `--lang L` | donor tag, else guessed from the donor file name | any ISO 639 form or English name; stored as 639-2/B (`ger`) |
-| `--title T` | language name | track title |
-| `--codec C` | `auto` | `auto`: copy the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
-| `--bitrate B` | ~96k per channel | lossy codecs only |
-| `--sample-rate N` | 48000 | re-encoded tracks; `0` keeps the donor's (Opus is always 48 kHz) |
-| `--default` | off | new track becomes the default audio track (only the default flag of the others is cleared) |
-| `--nudge-ms N` | 0 | manual shift on top of the measurement (positive delays the dub); verification expects it |
-| `--no-fill` | off | leave stretches without dub (before it starts, after it ends, scenes it lacks) silent instead of filling them with the target's original audio |
 
 ## mux
 
 - Existing outputs need `--force`; the output may not be an input file.
-- Written as the dotfile `.<output stem>.partial.mkv` (media servers ignore it), verified, then
-  renamed. A failed verification deletes it (`--keep-failed` renames it to `*.FAILED.mkv`).
-- `--integrity` also hashes every copied stream of target and output (`ffmpeg -f streamhash`) and
-  requires them to match; this reads both files completely.
-- `--report FILE` writes `{analysis, plan, verification}` as JSON.
+- Every added track is first written as a hidden sidecar next to the output
+  (`.<stem>.partial.d0a1.mka`, `.mks` for subtitles), then the kept target streams and the sidecars
+  are muxed into the dotfile `.<output stem>.partial.mkv` (media servers ignore both), verified, then
+  renamed. Sidecars are always removed; a failed verification deletes the output (`--keep-failed`
+  renames it to `*.FAILED.mkv`).
+- Verification: track counts, video copied, language tags, duration, interleaving (added audio
+  within 2 s of the video around it in the file), and per added audio track the sync along the whole
+  runtime.
+- `--integrity` also hashes every kept target stream in target and output (`ffmpeg -f streamhash`)
+  and requires them to match; this reads both files completely.
+- `--report FILE` writes `{analyses, plan, verification}` as JSON.
+
+## batch
+
+Pairs every media file in `TARGET_DIR` with one file per `DONOR_DIR` (`D1`, `D2`, ... in order) by
+episode key (`S01E02`, `s1e2`, `1x02`) or, without one, by film title (file name without year,
+resolution, codec and language tags). Then per pair: skip if the target already has every language
+that would be added, or if the output exists (without `--force`); else analyze, mux and verify like
+`mux`. Track options apply to every pair; `-o` is replaced by `--out-dir` (default: next to each
+target). `--dry-run` only prints the pairing and what would be done. Ends with a summary table; exit
+code 2 if any pair failed verification, 1 if any errored. `--report FILE` writes the table as JSON.
 
 ## tui
 
@@ -80,10 +107,13 @@ Option changes after an analysis re-plan instantly; only a new file or dub track
 
 ## JSON
 
-`analyze --json` prints `{analysis, plan}`. Field reference: the `Serialize` types in
-`driftless-core` (`analyze::Analysis`, `plan::Plan`, `verify::Verification`,
-`pipeline::MuxResult`). Key fields: `analysis.speed` (`factor`, `exact {num, den}`),
-`analysis.offset`, `analysis.segments[]` (`start`, `end`, `offset`, `first_probe`, `last_probe`),
-`analysis.gaps[]` (`start`, `end`, `kind` lead/cut/tail, `uncertainty`), `analysis.fill_gain_db`,
-`analysis.probes[]` (`donor_time`, `target_time`, `offset`, `residual`, `segment_residual`, `r`,
-`confident`), `analysis.stats` / `linear_stats`, `plan.codec`, `plan.codec_reason`.
+`analyze --json` prints `{analyses, plan}` (one analysis per donor). Field reference: the
+`Serialize` types in `driftless-core` (`analyze::Analysis`, `plan::Plan`, `verify::Verification`,
+`pipeline::MuxResult`). Key fields: `analyses[].speed` (`factor`, `exact {num, den}`),
+`analyses[].offset`, `analyses[].segments[]` (`start`, `end`, `offset`, `first_probe`,
+`last_probe`), `analyses[].gaps[]` (`start`, `end`, `kind` lead/cut/tail, `uncertainty`,
+`by_video`), `analyses[].fill_gain_db`, `analyses[].probes[]` (`donor_time`, `target_time`,
+`offset`, `residual`, `segment_residual`, `r`, `confident`); `plan.target_audio`,
+`plan.target_subs`, `plan.donors[]` (`speed`, `segments`, `gaps`, `audio[]` with `codec` and
+`codec_reason`, `subs[]`), `plan.muxer`; `verification.checks[]`, `verification.tracks[]` (per added
+audio track: `stats`, `worst`, `probes`).

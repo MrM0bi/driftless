@@ -1,4 +1,5 @@
-//! A mux plan: which donor track, how to stretch it and where to place it on the target timeline.
+//! A mux plan: which target tracks to keep, and per donor how its timeline maps onto the target and
+//! which of its audio and subtitle tracks are added.
 
 use crate::Rational;
 use serde::{Deserialize, Serialize};
@@ -114,62 +115,203 @@ impl Codec {
 /// Donor codecs Matroska takes by stream copy.
 pub const COPYABLE: &[&str] = &["aac", "ac3", "eac3", "dts", "truehd", "flac", "opus", "mp3", "vorbis", "mp2"];
 
-/// How to choose the codec: `None` = automatic (copy when possible, else FLAC).
-#[derive(Clone, Debug, Default)]
-pub struct PlanOptions {
-    /// Donor track to add (`None`: the first language the target lacks).
-    pub dub_track: Option<usize>,
-    /// Language (any ISO 639 form); `None`: donor tag, else guessed from the file name.
+/// Which file a track comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Target,
+    /// Index into the donor list.
+    Donor(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Audio,
+    Subtitle,
+}
+
+/// A track of one of the input files (`order` = position among that file's tracks of `kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackId {
+    pub source: Source,
+    pub kind: Kind,
+    pub order: usize,
+}
+
+impl TrackId {
+    pub fn new(source: Source, kind: Kind, order: usize) -> Self {
+        TrackId { source, kind, order }
+    }
+
+    /// Parse `T:a1`, `D2:s0` (donors counted from 1; case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        let (src, rest) = s.trim().split_once(':')?;
+        let source = match src.to_ascii_uppercase().as_str() {
+            "T" => Source::Target,
+            d => Source::Donor(d.strip_prefix('D')?.parse::<usize>().ok()?.checked_sub(1)?),
+        };
+        let mut c = rest.chars();
+        let kind = match c.next()?.to_ascii_lowercase() {
+            'a' => Kind::Audio,
+            's' => Kind::Subtitle,
+            _ => return None,
+        };
+        Some(TrackId { source, kind, order: c.as_str().parse().ok()? })
+    }
+
+    /// `T:a1`, `D1:s0` (donors counted from 1).
+    pub fn label(&self) -> String {
+        let src = match self.source {
+            Source::Target => "T".to_string(),
+            Source::Donor(i) => format!("D{}", i + 1),
+        };
+        format!("{src}:{}{}", if self.kind == Kind::Audio { 'a' } else { 's' }, self.order)
+    }
+}
+
+/// Which muxer writes the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Muxer {
+    Ffmpeg,
+    Mkvmerge,
+}
+
+impl Muxer {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ffmpeg" => Some(Muxer::Ffmpeg),
+            "mkvmerge" => Some(Muxer::Mkvmerge),
+            _ => None,
+        }
+    }
+}
+
+/// Which audio track gets the default flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultAudio {
+    /// Keep the target's flags.
+    #[default]
+    Keep,
+    /// The first added audio track.
+    FirstAdded,
+    Track(TrackId),
+}
+
+/// Track order in [`DonorOptions::names`] meaning "every added track of this kind".
+pub const ALL_TRACKS: usize = usize::MAX;
+
+/// Language and title given by the user for one added track.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TrackNames {
     pub language: Option<String>,
     pub title: Option<String>,
-    pub output: Option<PathBuf>,
+}
+
+/// Per-donor choices.
+#[derive(Clone, Debug, Default)]
+pub struct DonorOptions {
+    /// Audio tracks to add (`None`: automatic, the first language the target lacks).
+    pub audio: Option<Vec<usize>>,
+    /// Subtitle tracks to add (retimed like the audio).
+    pub subs: Vec<usize>,
+    /// Language/title overrides per added track (`kind`, donor order or [`ALL_TRACKS`]).
+    pub names: Vec<(Kind, usize, TrackNames)>,
+    /// Manual adjustment added to every offset (seconds; positive delays the donor's tracks).
+    pub nudge: f64,
     /// One offset for the whole film even when steps were found.
     pub linear: bool,
+}
+
+/// Job-level choices. `donors[i]` belongs to the i-th analysis passed to [`Plan::build`]; missing
+/// entries mean defaults.
+#[derive(Clone, Debug, Default)]
+pub struct PlanOptions {
+    pub output: Option<PathBuf>,
+    /// Target audio tracks to keep (`None`: all).
+    pub target_audio: Option<Vec<usize>>,
+    /// Target subtitle tracks to keep (`None`: all).
+    pub target_subs: Option<Vec<usize>>,
+    pub donors: Vec<DonorOptions>,
+    /// Codec for added audio: `None` = automatic (copy when possible, else FLAC).
     pub codec: Option<Codec>,
     pub bitrate: Option<String>,
     /// Output sample rate when re-encoding; `None` = 48 kHz, `Some(0)` = keep the donor's.
     pub sample_rate: Option<u32>,
-    /// Make the new track the default audio track.
-    pub default: bool,
-    /// Manual adjustment added to every offset (seconds; positive delays the new track).
-    pub nudge: f64,
+    pub default_audio: DefaultAudio,
     /// Leave gaps silent instead of filling them with the target's original audio.
     pub no_fill: bool,
+    /// `None`: mkvmerge when installed and the target is Matroska, else ffmpeg.
+    pub muxer: Option<Muxer>,
+    /// Whether mkvmerge was found (for the automatic choice).
+    pub mkvmerge_available: bool,
 }
 
+/// An added audio track.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Plan {
-    pub target: PathBuf,
-    pub donor: PathBuf,
-    /// Donor audio track to add (`0:a:N`).
-    pub donor_track: usize,
-    /// Target audio track used as the verification reference.
-    pub target_ref_track: usize,
-    pub speed: Speed,
-    /// Offsets already include `nudge`.
-    pub segments: Vec<PlanSegment>,
-    /// ISO 639-2/B code for the new track.
+pub struct NewAudio {
+    /// Donor audio track (`0:a:N`).
+    pub track: usize,
+    /// ISO 639-2/B code.
     pub language: Option<String>,
     pub title: Option<String>,
-    pub output: PathBuf,
     pub codec: Codec,
     /// Why this codec (shown to the user).
     pub codec_reason: String,
     pub bitrate: Option<String>,
     /// Output sample rate of a re-encoded track (ignored for copy).
     pub sample_rate: u32,
+    pub channels: u32,
     pub default: bool,
+}
+
+/// An added subtitle track, retimed onto the target timeline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewSub {
+    pub track: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub forced: bool,
+}
+
+/// How one donor's timeline maps onto the target, and what it contributes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DonorPlan {
+    pub donor: PathBuf,
+    /// Target audio track the donor was measured against (verification reference).
+    pub target_ref_track: usize,
+    pub speed: Speed,
+    /// Offsets already include `nudge`.
+    pub segments: Vec<PlanSegment>,
     pub nudge: f64,
-    /// Stretches without dub audio (already shifted by the nudge).
+    /// Stretches without donor audio (already shifted by the nudge).
     pub gaps: Vec<crate::analyze::Gap>,
     /// Fill the gaps with the target's reference track (else silence).
     pub fill: bool,
     /// Gain applied to the filled original audio to match the dub's level.
     pub fill_gain_db: f64,
+    pub audio: Vec<NewAudio>,
+    pub subs: Vec<NewSub>,
 }
 
-impl Plan {
-    /// Map a target time to the stretched-donor time that plays there.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Plan {
+    pub target: PathBuf,
+    pub output: PathBuf,
+    /// Target audio and subtitle tracks kept, in output order.
+    pub target_audio: Vec<usize>,
+    pub target_subs: Vec<usize>,
+    pub donors: Vec<DonorPlan>,
+    /// The default audio track (`None`: the target's flags are kept).
+    pub default_audio: Option<TrackId>,
+    pub muxer: Muxer,
+    pub muxer_reason: String,
+}
+
+impl DonorPlan {
+    /// Offset of the segment playing at `target_time`.
     pub fn offset_at(&self, target_time: f64) -> f64 {
         let mut off = self.segments.first().map(|s| s.offset).unwrap_or(0.0);
         for s in &self.segments {
@@ -180,53 +322,240 @@ impl Plan {
         off
     }
 
-    /// Build the mux plan from an analysis.
+    /// Piecewise map from donor time to target time, as `(donor_start, offset)` runs:
+    /// `target = donor / speed + offset` for donor times from `donor_start` on.
+    pub fn donor_runs(&self) -> Vec<(f64, f64)> {
+        let s = self.speed.factor;
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        for (i, seg) in self.segments.iter().enumerate() {
+            let d = if i == 0 { f64::NEG_INFINITY } else { (seg.start - seg.offset) * s };
+            // Overlapping donor ranges (donor material played twice): the later segment wins
+            // from where it starts.
+            runs.retain(|r| r.0 < d);
+            runs.push((d, seg.offset));
+        }
+        runs
+    }
+
+    /// Target time where donor time `d` plays.
+    pub fn donor_to_target(&self, d: f64) -> f64 {
+        let runs = self.donor_runs();
+        let off = runs.iter().rev().find(|r| d >= r.0).or(runs.first()).map(|r| r.1).unwrap_or(0.0);
+        d / self.speed.factor + off
+    }
+}
+
+impl Plan {
+    /// Every added track in output order (audio first, then subtitles).
+    pub fn new_tracks(&self) -> Vec<TrackId> {
+        let mut v = Vec::new();
+        for (i, d) in self.donors.iter().enumerate() {
+            v.extend(d.audio.iter().map(|a| TrackId::new(Source::Donor(i), Kind::Audio, a.track)));
+        }
+        for (i, d) in self.donors.iter().enumerate() {
+            v.extend(d.subs.iter().map(|s| TrackId::new(Source::Donor(i), Kind::Subtitle, s.track)));
+        }
+        v
+    }
+
+    /// Output audio index of an added audio track.
+    pub fn output_audio_index(&self, donor: usize, track: usize) -> Option<usize> {
+        let mut n = self.target_audio.len();
+        for (i, d) in self.donors.iter().enumerate() {
+            for a in &d.audio {
+                if i == donor && a.track == track {
+                    return Some(n);
+                }
+                n += 1;
+            }
+        }
+        None
+    }
+
+    pub fn audio_count(&self) -> usize {
+        self.target_audio.len() + self.donors.iter().map(|d| d.audio.len()).sum::<usize>()
+    }
+
+    pub fn sub_count(&self) -> usize {
+        self.target_subs.len() + self.donors.iter().map(|d| d.subs.len()).sum::<usize>()
+    }
+
+    pub fn inputs(&self) -> Vec<&std::path::Path> {
+        let mut v = vec![self.target.as_path()];
+        v.extend(self.donors.iter().map(|d| d.donor.as_path()));
+        v
+    }
+
+    /// Build the plan from one analysis per donor.
     pub fn build(
-        a: &crate::Analysis,
         target: &crate::MediaInfo,
-        donor: &crate::MediaInfo,
+        donors: &[(&crate::Analysis, &crate::MediaInfo)],
         o: &PlanOptions,
     ) -> anyhow::Result<Plan> {
-        use anyhow::{Context, bail};
-        let dub = crate::analyze::pick_dub_track(target, donor, o.dub_track)?;
-        let ds = &donor.audio[dub];
-        let language = match &o.language {
-            Some(l) => Some(crate::lang::normalize(l).with_context(|| format!("unknown language {l:?}"))?),
-            None => ds
-                .language
-                .as_deref()
-                .and_then(crate::lang::normalize)
-                .or_else(|| crate::lang::guess_from_filename(&donor.path)),
-        };
-        let mut segments: Vec<PlanSegment> = if !o.linear && a.segments.len() > 1 {
-            a.segments
+        use anyhow::bail;
+        if donors.is_empty() {
+            bail!("no donor");
+        }
+        let target_audio = pick_list(o.target_audio.as_deref(), target.audio.len(), "target audio")?;
+        let target_subs = pick_list(o.target_subs.as_deref(), target.subtitles.len(), "target subtitle")?;
+        let mut plans = Vec::new();
+        for (i, (a, d)) in donors.iter().enumerate() {
+            let def = DonorOptions::default();
+            let dopt = o.donors.get(i).unwrap_or(&def);
+            plans.push(donor_plan(i, a, target, d, dopt, o)?);
+        }
+        if plans.iter().all(|p| p.audio.is_empty() && p.subs.is_empty()) {
+            bail!("nothing to add: choose at least one donor audio or subtitle track");
+        }
+        let default_audio = match o.default_audio {
+            DefaultAudio::Keep => None,
+            DefaultAudio::FirstAdded => plans
                 .iter()
                 .enumerate()
-                .map(|(i, s)| PlanSegment { start: if i == 0 { 0.0 } else { s.start }, offset: s.offset })
-                .collect()
-        } else {
-            vec![PlanSegment { start: 0.0, offset: a.offset }]
+                .find_map(|(i, p)| p.audio.first().map(|a| TrackId::new(Source::Donor(i), Kind::Audio, a.track))),
+            DefaultAudio::Track(t) => Some(t),
         };
-        for s in segments.iter_mut() {
-            s.offset += o.nudge;
+        if let Some(t) = default_audio {
+            let ok = match t.source {
+                Source::Target => target_audio.contains(&t.order),
+                Source::Donor(i) => plans.get(i).is_some_and(|p| p.audio.iter().any(|a| a.track == t.order)),
+            };
+            if t.kind != Kind::Audio || !ok {
+                bail!("default track {} is not an audio track of the output", t.label());
+            }
         }
-        let mut gaps = a.gaps.clone();
-        for g in gaps.iter_mut() {
-            use crate::analyze::GapKind;
-            // The nudge moves the dub, so its lead/tail/cut edges move with it.
-            match g.kind {
-                GapKind::Lead => g.end += o.nudge,
-                GapKind::Tail => g.start += o.nudge,
-                GapKind::Cut => {
-                    g.start += o.nudge;
-                    g.end += o.nudge;
+        for (i, p) in plans.iter_mut().enumerate() {
+            for a in p.audio.iter_mut() {
+                a.default = default_audio == Some(TrackId::new(Source::Donor(i), Kind::Audio, a.track));
+            }
+        }
+        let (muxer, muxer_reason) = match o.muxer {
+            Some(Muxer::Mkvmerge) if !o.mkvmerge_available => bail!("mkvmerge not found"),
+            Some(m) => (m, "chosen".to_string()),
+            None if o.mkvmerge_available && target.is_matroska() => {
+                (Muxer::Mkvmerge, "installed, Matroska target".to_string())
+            }
+            None if o.mkvmerge_available => (Muxer::Ffmpeg, "target is not Matroska".to_string()),
+            None => (Muxer::Ffmpeg, "mkvmerge not installed".to_string()),
+        };
+        let mut langs: Vec<&str> = Vec::new();
+        for p in &plans {
+            for l in p.audio.iter().filter_map(|a| a.language.as_deref()) {
+                if !langs.contains(&l) {
+                    langs.push(l);
                 }
             }
-            g.start = g.start.max(0.0);
         }
-        gaps.retain(|g| g.end - g.start > crate::analyze::GAP_MIN);
-        let fill = !o.no_fill && !gaps.is_empty();
-        let copy_ok = a.speed.is_one() && segments.len() == 1 && segments[0].offset >= 0.0 && !fill;
+        if langs.is_empty() {
+            for l in plans.iter().flat_map(|p| p.subs.iter().filter_map(|s| s.language.as_deref())) {
+                if !langs.contains(&l) {
+                    langs.push(l);
+                }
+            }
+        }
+        let output = o.output.clone().unwrap_or_else(|| crate::mux::default_output(&target.path, &langs));
+        Ok(Plan {
+            target: target.path.clone(),
+            output,
+            target_audio,
+            target_subs,
+            donors: plans,
+            default_audio,
+            muxer,
+            muxer_reason,
+        })
+    }
+}
+
+/// Parse a track list: `all` (`None`), `none`, or comma-separated indices.
+pub fn parse_list(s: &str) -> Option<Option<Vec<usize>>> {
+    match s.trim() {
+        "all" => Some(None),
+        "none" | "" => Some(Some(vec![])),
+        l => l.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<usize>>>().map(Some),
+    }
+}
+
+/// `None` = all of `n`; else checked and deduplicated, in file order.
+fn pick_list(list: Option<&[usize]>, n: usize, what: &str) -> anyhow::Result<Vec<usize>> {
+    match list {
+        None => Ok((0..n).collect()),
+        Some(l) => {
+            if let Some(bad) = l.iter().find(|&&i| i >= n) {
+                anyhow::bail!("{what} track {bad} does not exist ({n} present)");
+            }
+            Ok((0..n).filter(|i| l.contains(i)).collect())
+        }
+    }
+}
+
+fn names_for(dopt: &DonorOptions, kind: Kind, track: usize) -> TrackNames {
+    let find = |t: usize| dopt.names.iter().find(|(k, x, _)| *k == kind && *x == t).map(|x| x.2.clone());
+    let (one, all) = (find(track).unwrap_or_default(), find(ALL_TRACKS).unwrap_or_default());
+    TrackNames { language: one.language.or(all.language), title: one.title.or(all.title) }
+}
+
+/// Resolve language: explicit, else the track's tag, else guessed from the file name.
+fn language(
+    explicit: Option<&str>,
+    tag: Option<&str>,
+    path: &std::path::Path,
+) -> anyhow::Result<Option<&'static crate::lang::Lang>> {
+    use anyhow::Context;
+    Ok(match explicit {
+        Some(l) => Some(crate::lang::normalize(l).with_context(|| format!("unknown language {l:?}"))?),
+        None => tag.and_then(crate::lang::normalize).or_else(|| crate::lang::guess_from_filename(path)),
+    })
+}
+
+fn donor_plan(
+    i: usize,
+    a: &crate::Analysis,
+    target: &crate::MediaInfo,
+    donor: &crate::MediaInfo,
+    dopt: &DonorOptions,
+    o: &PlanOptions,
+) -> anyhow::Result<DonorPlan> {
+    use anyhow::bail;
+    let mut segments: Vec<PlanSegment> = if !dopt.linear && a.segments.len() > 1 {
+        a.segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| PlanSegment { start: if i == 0 { 0.0 } else { s.start }, offset: s.offset })
+            .collect()
+    } else {
+        vec![PlanSegment { start: 0.0, offset: a.offset }]
+    };
+    for s in segments.iter_mut() {
+        s.offset += dopt.nudge;
+    }
+    let mut gaps = a.gaps.clone();
+    for g in gaps.iter_mut() {
+        use crate::analyze::GapKind;
+        // The nudge moves the dub, so its lead/tail/cut edges move with it.
+        match g.kind {
+            GapKind::Lead => g.end += dopt.nudge,
+            GapKind::Tail => g.start += dopt.nudge,
+            GapKind::Cut => {
+                g.start += dopt.nudge;
+                g.end += dopt.nudge;
+            }
+        }
+        g.start = g.start.max(0.0);
+    }
+    gaps.retain(|g| g.end - g.start > crate::analyze::GAP_MIN);
+    let fill = !o.no_fill && !gaps.is_empty();
+    let copy_ok = a.speed.is_one() && segments.len() == 1 && segments[0].offset >= 0.0 && !fill;
+
+    let audio_tracks = match &dopt.audio {
+        Some(l) => pick_list(Some(l), donor.audio.len(), &format!("donor {} audio", i + 1))?,
+        None => vec![crate::analyze::pick_dub_track(target, donor, None)?],
+    };
+    let mut audio = Vec::new();
+    for t in audio_tracks {
+        let ds = &donor.audio[t];
+        let names = names_for(dopt, Kind::Audio, t);
+        let lang = language(names.language.as_deref(), ds.language.as_deref(), &donor.path)?;
         let copyable = COPYABLE.contains(&ds.codec.as_str());
         let (codec, codec_reason) = match o.codec {
             Some(Codec::Copy) if !copyable => bail!("{} audio cannot be stream-copied into Matroska", ds.codec),
@@ -253,27 +582,59 @@ impl Plan {
             (_, Some(r)) => r,
         };
         let bitrate = o.bitrate.clone().or_else(|| codec.default_bitrate(ds.channels.min(6)));
-        let output =
-            o.output.clone().unwrap_or_else(|| crate::mux::default_output(&target.path, language.map(|l| l.bib)));
-        Ok(Plan {
-            target: target.path.clone(),
-            donor: donor.path.clone(),
-            donor_track: dub,
-            target_ref_track: a.target.track,
-            speed: a.speed,
-            segments,
-            language: language.map(|l| l.bib.to_string()),
-            title: o.title.clone().or_else(|| language.map(|l| l.name.to_string())),
-            output,
+        audio.push(NewAudio {
+            track: t,
+            language: lang.map(|l| l.bib.to_string()),
+            title: names.title.or_else(|| ds.title.clone()).or_else(|| lang.map(|l| l.name.to_string())),
             codec,
             codec_reason,
             bitrate,
             sample_rate,
-            default: o.default,
-            nudge: o.nudge,
-            gaps,
-            fill,
-            fill_gain_db: a.fill_gain_db,
-        })
+            channels: ds.channels,
+            default: false,
+        });
+    }
+    let mut subs = Vec::new();
+    for t in pick_list(Some(&dopt.subs), donor.subtitles.len(), &format!("donor {} subtitle", i + 1))? {
+        let ss = &donor.subtitles[t];
+        let names = names_for(dopt, Kind::Subtitle, t);
+        let lang = language(names.language.as_deref(), ss.language.as_deref(), &donor.path)?;
+        subs.push(NewSub {
+            track: t,
+            codec: ss.codec.clone(),
+            language: lang.map(|l| l.bib.to_string()),
+            title: names.title.or_else(|| ss.title.clone()),
+            forced: ss.forced,
+        });
+    }
+    Ok(DonorPlan {
+        donor: donor.path.clone(),
+        target_ref_track: a.target.track,
+        speed: a.speed,
+        segments,
+        nudge: dopt.nudge,
+        gaps,
+        fill,
+        fill_gain_db: a.fill_gain_db,
+        audio,
+        subs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_track_ids_and_lists() {
+        assert_eq!(TrackId::parse("T:a1"), Some(TrackId::new(Source::Target, Kind::Audio, 1)));
+        assert_eq!(TrackId::parse("d2:S0"), Some(TrackId::new(Source::Donor(1), Kind::Subtitle, 0)));
+        assert_eq!(TrackId::parse("D0:a0"), None);
+        assert_eq!(TrackId::parse("D1:v0"), None);
+        assert_eq!(TrackId::new(Source::Donor(0), Kind::Audio, 3).label(), "D1:a3");
+        assert_eq!(parse_list("all"), Some(None));
+        assert_eq!(parse_list("none"), Some(Some(vec![])));
+        assert_eq!(parse_list("0, 2"), Some(Some(vec![0, 2])));
+        assert_eq!(parse_list("x"), None);
     }
 }

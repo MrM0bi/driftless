@@ -1,24 +1,25 @@
-//! Render the donor track onto the target timeline and mux it into a copy of the target.
+//! Render the added tracks and assemble the output.
 //!
+//! Every added track is first written to a hidden sidecar file next to the output, on the target
+//! timeline:
 //! ```text
-//! ffmpeg #1: donor track -> container timeline -> exact speed change -> f32 PCM ──┐
-//!                                                                                  │ stdout
-//! driftless: place samples per plan segment (offset, 10 ms crossfades at steps)  <─┘
-//!                                                                                  │ stdin
-//! ffmpeg #2: target (all streams copied) + PCM -> FLAC/AAC/...  ──> .output.partial.mkv  <─┘
+//! audio, re-encoded: ffmpeg (donor track -> exact speed change -> f32 PCM) -> router -> ffmpeg (encode) -> .mka
+//!   (the router places samples per segment with 10 ms crossfades and fills gaps with the
+//!    target's original audio from a third ffmpeg)
+//! audio, copied:     ffmpeg -itsoffset <offset> (donor packets untouched)                       -> .mka
+//! subtitles:         ffmpeg -copyts, timestamps mapped piecewise with the setts filter          -> .mks
 //! ```
-//! A plan with speed 1, one segment and a non-negative offset can instead stream-copy the donor
-//! packets with shifted timestamps (`Codec::Copy`).
-//! The video is never decoded or re-encoded.
+//! Then ffmpeg or mkvmerge copies the kept target streams plus the sidecars into the output. The
+//! video is never decoded or re-encoded; sidecars are removed afterwards in every case.
 
-use crate::plan::{Codec, Plan, Speed};
+use crate::plan::{Codec, DonorPlan, Muxer, NewAudio, Plan, Source as Src, Speed};
 use crate::probe::MediaInfo;
 use crate::progress::Cancelled;
 use crate::{Progress, Tools};
 use anyhow::{Context, Result, bail};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 
 /// Crossfade length at segment boundaries.
 const CROSSFADE: f64 = 0.010;
@@ -45,10 +46,11 @@ pub fn stretch_filter(speed: Speed, out_rate: u32) -> Option<String> {
     })
 }
 
-/// Default output path: `<target stem>.<lang>.mkv` next to the target.
-pub fn default_output(target: &Path, language: Option<&str>) -> PathBuf {
+/// Default output path: `<target stem>.<lang>[.<lang>...].mkv` next to the target.
+pub fn default_output(target: &Path, languages: &[&str]) -> PathBuf {
     let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
-    target.with_file_name(format!("{stem}.{}.mkv", language.unwrap_or("dub")))
+    let tag = if languages.is_empty() { "dub".to_string() } else { languages.join(".") };
+    target.with_file_name(format!("{stem}.{tag}.mkv"))
 }
 
 /// Temporary path the mux writes to before verification: a dotfile next to the output, so media
@@ -56,6 +58,13 @@ pub fn default_output(target: &Path, language: Option<&str>) -> PathBuf {
 pub fn partial_path(output: &Path) -> PathBuf {
     let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     output.with_file_name(format!(".{stem}.partial.mkv"))
+}
+
+/// Hidden sidecar for one added track, next to the output.
+fn sidecar_path(output: &Path, donor: usize, kind: char, track: usize) -> PathBuf {
+    let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = if kind == 'a' { "mka" } else { "mks" };
+    output.with_file_name(format!(".{stem}.partial.d{donor}{kind}{track}.{ext}"))
 }
 
 fn drain_stderr(child: &mut Child) -> std::thread::JoinHandle<String> {
@@ -80,197 +89,110 @@ fn default_layout(ch: usize) -> String {
 /// Target audio codecs Matroska cannot take by copy; they become FLAC (lossless).
 const PCM_NEEDS_FLAC: &[&str] = &["pcm_dvd", "pcm_bluray"];
 
-/// Arguments mapping and copying the target's streams (output stream order = target order, the
-/// new track last): data streams and cover images dropped, `mov_text` to SRT, disc PCM to FLAC.
-pub fn target_map_args(target: &MediaInfo) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-map".into(), "0".into(), "-map".into(), "-0:d".into()];
-    for i in &target.attached_pics {
-        a.extend(["-map".into(), format!("-0:{i}")]);
-    }
-    a.extend(["-c".into(), "copy".into()]);
-    for s in &target.subtitles {
-        if s.codec == "mov_text" {
-            a.extend([format!("-c:s:{}", s.order), "srt".into()]);
+/// Removes the sidecars when dropped (success, error or cancel).
+struct Sidecars(Vec<PathBuf>);
+
+impl Drop for Sidecars {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
         }
     }
-    for t in &target.audio {
-        if PCM_NEEDS_FLAC.contains(&t.codec.as_str()) {
-            a.extend([format!("-c:a:{}", t.order), "flac".into()]);
-        }
-    }
-    a
 }
 
-/// Metadata and disposition arguments for the new track at output audio index `n`.
-fn track_args(plan: &Plan, target: &MediaInfo, n: usize) -> Vec<String> {
-    let mut a = Vec::new();
-    if let Some(l) = &plan.language {
-        a.extend([format!("-metadata:s:a:{n}"), format!("language={l}")]);
-    }
-    if let Some(t) = &plan.title {
-        a.extend([format!("-metadata:s:a:{n}"), format!("title={t}")]);
-    }
-    if plan.default {
-        // Clear only the default flag on the originals; forced/comment flags stay.
-        for t in &target.audio {
-            a.extend([format!("-disposition:a:{}", t.order), "-default".into()]);
-        }
-        a.extend([format!("-disposition:a:{n}"), "default".into()]);
-    } else {
-        a.extend([format!("-disposition:a:{n}"), "0".into()]);
-    }
-    a
+/// One rendered track ready for assembly.
+struct Side {
+    path: PathBuf,
+    sub: bool,
+    language: Option<String>,
+    title: Option<String>,
+    default: bool,
+    forced: bool,
 }
 
-/// Render `plan` into `dest` (Matroska). The caller verifies and renames.
+/// Render every added track and assemble `plan` into `dest` (Matroska). The caller verifies and
+/// renames. `donors[i]` is the probe of `plan.donors[i]`.
 pub fn render(
     tools: &Tools,
     plan: &Plan,
     target: &MediaInfo,
-    donor: &MediaInfo,
+    donors: &[MediaInfo],
     dest: &Path,
     progress: &dyn Progress,
 ) -> Result<()> {
-    if plan.codec == Codec::Copy {
-        return render_copy(tools, plan, target, dest, progress);
-    }
-    let ds = donor.audio.get(plan.donor_track).context("donor track out of range")?;
-    let ch = ds.channels.max(1) as usize;
-    let layout = ds.channel_layout.clone().unwrap_or_else(|| default_layout(ch));
-    let rate = plan.sample_rate;
-
-    let mut chain = vec!["aresample=async=1:first_pts=0".to_string()];
-    match stretch_filter(plan.speed, rate) {
-        Some(f) => chain.push(f),
-        None if rate != ds.sample_rate => chain.push(format!("aresample={rate}")),
-        None => {}
-    }
-    let mut dec = tools
-        .ffmpeg()
-        .arg("-i")
-        .arg(&donor.path)
-        .args(["-map", &format!("0:a:{}", plan.donor_track), "-vn", "-sn", "-dn"])
-        .args(["-af", &chain.join(",")])
-        .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to start ffmpeg (decode)")?;
-    let dec_err = drain_stderr(&mut dec);
-
-    let n = target.audio.len();
-    let mut mux_cmd = tools.ffmpeg();
-    mux_cmd
-        .arg("-y")
-        .arg("-i")
-        .arg(&target.path)
-        .args(["-f", "f32le", "-ar", &rate.to_string(), "-ch_layout", &layout, "-i", "pipe:0"])
-        .args(target_map_args(target))
-        .args(["-map", "1:a"])
-        .args([format!("-c:a:{n}"), plan.codec.encoder().unwrap_or("flac").to_string()]);
-    if let Some(b) = plan.bitrate.as_ref().filter(|_| plan.codec != Codec::Flac) {
-        mux_cmd.args([format!("-b:a:{n}"), b.clone()]);
-    }
-    if matches!(plan.codec, Codec::Ac3 | Codec::Eac3) && ch > 6 {
-        mux_cmd.args([format!("-ac:a:{n}"), "6".into()]);
-    }
-    mux_cmd.args(track_args(plan, target, n)).args(["-f", "matroska"]).arg(dest);
-    let mut mux = mux_cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to start ffmpeg (mux)")?;
-    let mux_err = drain_stderr(&mut mux);
-
-    // Original audio for the gaps: the target's reference track on the dub's layout and rate.
-    let mut filler = if plan.fill {
-        let mut c = tools
-            .ffmpeg()
-            .arg("-i")
-            .arg(&target.path)
-            .args(["-map", &format!("0:a:{}", plan.target_ref_track), "-vn", "-sn", "-dn"])
-            .args(["-af", "aresample=async=1:first_pts=0"])
-            .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to start ffmpeg (fill decode)")?;
-        let out = c.stdout.take();
-        Some((c, out))
-    } else {
-        None
-    };
-    let routed = route(
-        plan,
-        rate,
-        ch,
-        target.duration,
-        encoder_delay(plan.codec),
-        dec.stdout.take().unwrap(),
-        filler.as_mut().and_then(|f| f.1.take()),
-        mux.stdin.take().unwrap(),
-        progress,
-    );
-    if let Some((mut c, _)) = filler {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    // Routing stops at the end of the target timeline; a donor with audio left gets cut off.
-    let reached_eof = matches!(routed, Ok(true));
-    if !reached_eof {
-        let _ = dec.kill();
-    }
-    if routed.as_ref().is_err_and(|e| e.is::<Cancelled>()) {
-        let _ = mux.kill();
-    }
-    let dec_status = dec.wait()?;
-    let mux_status = mux.wait()?;
-    let (dec_msg, mux_msg) = (dec_err.join().unwrap_or_default(), mux_err.join().unwrap_or_default());
-    if let Err(e) = &routed {
-        if e.is::<Cancelled>() {
-            return Err(Cancelled.into());
+    let mut guard = Sidecars(vec![]);
+    let mut sides = Vec::new();
+    for (i, (dp, donor)) in plan.donors.iter().zip(donors).enumerate() {
+        for a in &dp.audio {
+            let path = sidecar_path(&plan.output, i, 'a', a.track);
+            guard.0.push(path.clone());
+            progress.stage(&format!(
+                "rendering {} audio #{} ({}, {})",
+                donor.name(),
+                a.track,
+                a.language.as_deref().unwrap_or("und"),
+                codec_name(a.codec)
+            ));
+            if a.codec == Codec::Copy {
+                render_copy(tools, dp, a, donor, target.duration, &path, progress)?;
+            } else {
+                render_audio(tools, dp, a, target, donor, &path, progress)?;
+            }
+            sides.push(Side {
+                path,
+                sub: false,
+                language: a.language.clone(),
+                title: a.title.clone(),
+                default: a.default,
+                forced: false,
+            });
         }
     }
-    if !mux_status.success() {
-        bail!("ffmpeg mux failed: {}", mux_msg.trim());
+    for (i, (dp, donor)) in plan.donors.iter().zip(donors).enumerate() {
+        for s in &dp.subs {
+            let path = sidecar_path(&plan.output, i, 's', s.track);
+            guard.0.push(path.clone());
+            progress.stage(&format!("retiming {} subtitles #{}", donor.name(), s.track));
+            render_sub(tools, dp, s.track, &s.codec, donor, &path)?;
+            sides.push(Side {
+                path,
+                sub: true,
+                language: s.language.clone(),
+                title: s.title.clone(),
+                default: false,
+                forced: s.forced,
+            });
+        }
     }
-    routed.with_context(|| format!("routing audio failed; ffmpeg said: {} {}", dec_msg.trim(), mux_msg.trim()))?;
-    if reached_eof && !dec_status.success() {
-        bail!("ffmpeg decode failed: {}", dec_msg.trim());
+    progress.stage(&format!("muxing with {}", if plan.muxer == Muxer::Mkvmerge { "mkvmerge" } else { "ffmpeg" }));
+    match plan.muxer {
+        Muxer::Ffmpeg => assemble_ffmpeg(tools, plan, target, &sides, dest, progress),
+        Muxer::Mkvmerge => assemble_mkvmerge(tools, plan, target, &sides, dest, progress),
     }
-    Ok(())
 }
 
-/// Stream-copy the donor track with its timestamps shifted by the (single, non-negative) offset.
-fn render_copy(tools: &Tools, plan: &Plan, target: &MediaInfo, dest: &Path, progress: &dyn Progress) -> Result<()> {
-    let offset = plan.segments.first().map(|s| s.offset).unwrap_or(0.0);
-    let n = target.audio.len();
-    let mut cmd = tools.ffmpeg();
-    cmd.arg("-y")
-        .arg("-i")
-        .arg(&target.path)
-        .args(["-itsoffset", &format!("{offset:.6}"), "-i"])
-        .arg(&plan.donor)
-        .args(target_map_args(target))
-        .args(["-map", &format!("1:a:{}", plan.donor_track), "-t", &format!("{:.3}", target.duration)])
-        .args(track_args(plan, target, n))
-        .args(["-progress", "pipe:1", "-nostats", "-f", "matroska"])
-        .arg(dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("failed to start ffmpeg (mux)")?;
+fn codec_name(c: Codec) -> &'static str {
+    match c {
+        Codec::Copy => "copy",
+        Codec::Flac => "flac",
+        Codec::Aac => "aac",
+        Codec::Ac3 => "ac3",
+        Codec::Eac3 => "eac3",
+        Codec::Opus => "opus",
+    }
+}
+
+/// Run an ffmpeg that writes `-progress pipe:1`, reporting fractions of `total` seconds.
+fn run_ffmpeg_progress(mut cmd: Command, total: f64, what: &str, progress: &dyn Progress) -> Result<()> {
+    cmd.args(["-progress", "pipe:1", "-nostats"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("failed to start ffmpeg ({what})"))?;
     let err = drain_stderr(&mut child);
-    let total_us = target.duration * 1e6;
     let out = BufReader::new(child.stdout.take().unwrap());
-    for line in std::io::BufRead::lines(out) {
+    for line in out.lines() {
         let line = line?;
         if let Some(v) = line.strip_prefix("out_time_us=") {
             if let Ok(us) = v.trim().parse::<f64>() {
-                progress.fraction(us / total_us);
+                progress.fraction((us / 1e6 / total.max(1.0)).clamp(0.0, 1.0));
             }
         }
         if progress.cancelled() {
@@ -281,7 +203,384 @@ fn render_copy(tools: &Tools, plan: &Plan, target: &MediaInfo, dest: &Path, prog
     }
     let status = child.wait()?;
     if !status.success() {
-        bail!("ffmpeg mux failed: {}", err.join().unwrap_or_default().trim());
+        bail!("ffmpeg {what} failed: {}", err.join().unwrap_or_default().trim());
+    }
+    progress.fraction(1.0);
+    Ok(())
+}
+
+/// Stream-copy a donor audio track shifted by the (single, non-negative) offset.
+fn render_copy(
+    tools: &Tools,
+    dp: &DonorPlan,
+    a: &NewAudio,
+    donor: &MediaInfo,
+    duration: f64,
+    dest: &Path,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let offset = dp.segments.first().map(|s| s.offset).unwrap_or(0.0);
+    let mut cmd = tools.ffmpeg();
+    cmd.arg("-y")
+        .args(["-itsoffset", &format!("{offset:.6}"), "-i"])
+        .arg(&donor.path)
+        .args(["-map", &format!("0:a:{}", a.track), "-c", "copy", "-t", &format!("{duration:.3}")])
+        .args(["-f", "matroska"])
+        .arg(dest);
+    run_ffmpeg_progress(cmd, duration, "copy", progress)
+}
+
+/// `setts` expression mapping donor timestamps onto the target timeline, piecewise per segment.
+pub fn retime_expr(dp: &DonorPlan) -> String {
+    let s = dp.speed.factor;
+    let runs = dp.donor_runs();
+    let piece = |off: f64| format!("TS/{s:.12}+{off:.6}/TB");
+    let mut e = piece(runs.first().map(|r| r.1).unwrap_or(0.0));
+    for (d, off) in runs.iter().skip(1) {
+        e = format!("if(gte(TS*TB\\,{d:.6})\\,{}\\,{e})", piece(*off));
+    }
+    format!("setts=ts=max(0\\,{e})")
+}
+
+/// Copy (or convert to SRT) a donor subtitle track with retimed timestamps.
+fn render_sub(tools: &Tools, dp: &DonorPlan, track: usize, codec: &str, donor: &MediaInfo, dest: &Path) -> Result<()> {
+    let mut cmd = tools.ffmpeg();
+    cmd.arg("-y")
+        .arg("-copyts")
+        .arg("-i")
+        .arg(&donor.path)
+        .args(["-map", &format!("0:s:{track}")])
+        .args(["-c:s", if codec == "mov_text" { "srt" } else { "copy" }])
+        .args(["-bsf:s", &retime_expr(dp)])
+        .args(["-f", "matroska"])
+        .arg(dest);
+    crate::tools::run_capture(&mut cmd).map(|_| ())
+}
+
+/// Decode, stretch and route one donor audio track, encode it into a sidecar.
+fn render_audio(
+    tools: &Tools,
+    dp: &DonorPlan,
+    a: &NewAudio,
+    target: &MediaInfo,
+    donor: &MediaInfo,
+    dest: &Path,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let ds = donor.audio.get(a.track).context("donor track out of range")?;
+    let ch = ds.channels.max(1) as usize;
+    let layout = ds.channel_layout.clone().unwrap_or_else(|| default_layout(ch));
+    let rate = a.sample_rate;
+    let mut dec = decoder(tools, &donor.path, a.track, dp.speed, ds.sample_rate, rate, ch, None)?;
+    let dec_err = drain_stderr(&mut dec);
+
+    let mut enc_cmd = tools.ffmpeg();
+    enc_cmd
+        .arg("-y")
+        .args(["-f", "f32le", "-ar", &rate.to_string(), "-ch_layout", &layout, "-i", "pipe:0"])
+        .args(["-c:a", a.codec.encoder().unwrap_or("flac")]);
+    if let Some(b) = a.bitrate.as_ref().filter(|_| a.codec != Codec::Flac) {
+        enc_cmd.args(["-b:a", b]);
+    }
+    if matches!(a.codec, Codec::Ac3 | Codec::Eac3) && ch > 6 {
+        enc_cmd.args(["-ac", "6"]);
+    }
+    enc_cmd.args(["-f", "matroska"]).arg(dest);
+    let mut enc = enc_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg (encode)")?;
+    let enc_err = drain_stderr(&mut enc);
+
+    // Original audio for the gaps: the target's reference track on the dub's layout and rate.
+    let mut filler =
+        if dp.fill { Some(ref_decoder(tools, target, dp.target_ref_track, rate, ch, None)?) } else { None };
+    let total = (target.duration * rate as f64).ceil() as i64;
+    let window = Window { start: encoder_delay(a.codec), end: total, src_base: 0, fill_base: 0 };
+    let routed = route(
+        dp,
+        rate,
+        ch,
+        window,
+        dec.stdout.take().unwrap(),
+        filler.as_mut().and_then(|f| f.stdout.take()),
+        enc.stdin.take().unwrap(),
+        progress,
+    );
+    if let Some(mut c) = filler {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    // Routing stops at the end of the target timeline; a donor with audio left gets cut off.
+    let reached_eof = matches!(routed, Ok(true));
+    if !reached_eof {
+        let _ = dec.kill();
+    }
+    if routed.as_ref().is_err_and(|e| e.is::<Cancelled>()) {
+        let _ = enc.kill();
+    }
+    let dec_status = dec.wait()?;
+    let enc_status = enc.wait()?;
+    let (dec_msg, enc_msg) = (dec_err.join().unwrap_or_default(), enc_err.join().unwrap_or_default());
+    if let Err(e) = &routed {
+        if e.is::<Cancelled>() {
+            return Err(Cancelled.into());
+        }
+    }
+    if !enc_status.success() {
+        bail!("ffmpeg encode failed: {}", enc_msg.trim());
+    }
+    routed.with_context(|| format!("routing audio failed; ffmpeg said: {} {}", dec_msg.trim(), enc_msg.trim()))?;
+    if reached_eof && !dec_status.success() {
+        bail!("ffmpeg decode failed: {}", dec_msg.trim());
+    }
+    Ok(())
+}
+
+/// ffmpeg decoding a donor audio track to stretched f32 PCM on stdout, optionally from donor
+/// time `seek` on (approximate to the sample; for previews).
+#[allow(clippy::too_many_arguments)]
+pub fn decoder(
+    tools: &Tools,
+    path: &Path,
+    track: usize,
+    speed: Speed,
+    in_rate: u32,
+    rate: u32,
+    ch: usize,
+    seek: Option<f64>,
+) -> Result<Child> {
+    let mut chain = vec!["aresample=async=1:first_pts=0".to_string()];
+    match stretch_filter(speed, rate) {
+        Some(f) => chain.push(f),
+        None if rate != in_rate => chain.push(format!("aresample={rate}")),
+        None => {}
+    }
+    let mut cmd = tools.ffmpeg();
+    if let Some(t) = seek {
+        cmd.args(["-ss", &format!("{:.6}", t.max(0.0))]);
+    }
+    cmd.arg("-i")
+        .arg(path)
+        .args(["-map", &format!("0:a:{track}"), "-vn", "-sn", "-dn"])
+        .args(["-af", &chain.join(",")])
+        .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg (decode)")
+}
+
+/// ffmpeg decoding a target audio track to f32 PCM on stdout (gap fill, previews).
+pub fn ref_decoder(
+    tools: &Tools,
+    target: &MediaInfo,
+    track: usize,
+    rate: u32,
+    ch: usize,
+    seek: Option<f64>,
+) -> Result<Child> {
+    let mut cmd = tools.ffmpeg();
+    if let Some(t) = seek {
+        cmd.args(["-ss", &format!("{:.6}", t.max(0.0))]);
+    }
+    cmd.arg("-i")
+        .arg(&target.path)
+        .args(["-map", &format!("0:a:{track}"), "-vn", "-sn", "-dn"])
+        .args(["-af", "aresample=async=1:first_pts=0"])
+        .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to start ffmpeg (reference decode)")
+}
+
+/// Output dispositions: the chosen default audio track, the rest without the default flag.
+fn audio_default_flags(plan: &Plan) -> Vec<(usize, bool)> {
+    let Some(d) = plan.default_audio else { return vec![] };
+    let mut v = Vec::new();
+    for (n, &t) in plan.target_audio.iter().enumerate() {
+        v.push((n, d.source == Src::Target && d.order == t));
+    }
+    let mut n = plan.target_audio.len();
+    for (i, dp) in plan.donors.iter().enumerate() {
+        for a in &dp.audio {
+            v.push((n, d.source == Src::Donor(i) && d.order == a.track));
+            n += 1;
+        }
+    }
+    v
+}
+
+fn assemble_ffmpeg(
+    tools: &Tools,
+    plan: &Plan,
+    target: &MediaInfo,
+    sides: &[Side],
+    dest: &Path,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let mut cmd = tools.ffmpeg();
+    // -copyts: every input keeps its timestamps (the sidecars are already on the target timeline).
+    cmd.arg("-y").arg("-copyts").arg("-i").arg(&target.path);
+    for s in sides {
+        cmd.arg("-i").arg(&s.path);
+    }
+    cmd.args(["-map", "0:V?"]);
+    for t in &plan.target_audio {
+        cmd.args(["-map".to_string(), format!("0:a:{t}")]);
+    }
+    for (i, _) in sides.iter().enumerate().filter(|(_, s)| !s.sub) {
+        cmd.args(["-map".to_string(), format!("{}:a:0", i + 1)]);
+    }
+    for t in &plan.target_subs {
+        cmd.args(["-map".to_string(), format!("0:s:{t}")]);
+    }
+    for (i, _) in sides.iter().enumerate().filter(|(_, s)| s.sub) {
+        cmd.args(["-map".to_string(), format!("{}:s:0", i + 1)]);
+    }
+    cmd.args(["-map", "0:t?", "-c", "copy"]);
+    for (n, &t) in plan.target_subs.iter().enumerate() {
+        if target.subtitles[t].codec == "mov_text" {
+            cmd.args([format!("-c:s:{n}"), "srt".into()]);
+        }
+    }
+    for (n, &t) in plan.target_audio.iter().enumerate() {
+        if PCM_NEEDS_FLAC.contains(&target.audio[t].codec.as_str()) {
+            cmd.args([format!("-c:a:{n}"), "flac".into()]);
+        }
+    }
+    let (mut na, mut ns) = (plan.target_audio.len(), plan.target_subs.len());
+    for s in sides {
+        let spec = if s.sub {
+            ns += 1;
+            format!("s:{}", ns - 1)
+        } else {
+            na += 1;
+            format!("a:{}", na - 1)
+        };
+        if let Some(l) = &s.language {
+            cmd.args([format!("-metadata:s:{spec}"), format!("language={l}")]);
+        }
+        if let Some(t) = &s.title {
+            cmd.args([format!("-metadata:s:{spec}"), format!("title={t}")]);
+        }
+        let disp = match (s.default, s.forced) {
+            (true, _) => "default",
+            (false, true) => "forced",
+            _ => "0",
+        };
+        cmd.args([format!("-disposition:{spec}"), disp.into()]);
+    }
+    for (n, default) in audio_default_flags(plan) {
+        if n < plan.target_audio.len() {
+            // Clear or set only the default flag on the originals; forced/comment flags stay.
+            cmd.args([format!("-disposition:a:{n}"), if default { "+default" } else { "-default" }.into()]);
+        }
+    }
+    cmd.args(["-f", "matroska"]).arg(dest);
+    run_ffmpeg_progress(cmd, target.duration, "mux", progress)
+}
+
+/// mkvmerge track ids of the target by type (`audio`, `subtitles`), in file order.
+fn mkvmerge_ids(mkvmerge: &Path, target: &Path) -> Result<(Vec<u64>, Vec<u64>)> {
+    let mut cmd = crate::tools::command(mkvmerge);
+    cmd.arg("-J").arg(target);
+    let out = crate::tools::run_capture(&mut cmd)?;
+    let v: serde_json::Value = serde_json::from_slice(&out).context("mkvmerge -J returned invalid JSON")?;
+    let (mut a, mut s) = (vec![], vec![]);
+    for t in v.get("tracks").and_then(|t| t.as_array()).into_iter().flatten() {
+        let id = t.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+        match t.get("type").and_then(|x| x.as_str()) {
+            Some("audio") => a.push(id),
+            Some("subtitles") => s.push(id),
+            _ => {}
+        }
+    }
+    Ok((a, s))
+}
+
+fn assemble_mkvmerge(
+    tools: &Tools,
+    plan: &Plan,
+    target: &MediaInfo,
+    sides: &[Side],
+    dest: &Path,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let mkvmerge = tools.mkvmerge.as_ref().context("mkvmerge not found")?;
+    let (aids, sids) = mkvmerge_ids(mkvmerge, &target.path)?;
+    if aids.len() != target.audio.len() || sids.len() != target.subtitles.len() {
+        bail!(
+            "mkvmerge and ffprobe disagree on the target's tracks ({} vs {} audio, {} vs {} subtitles); use --muxer ffmpeg",
+            aids.len(),
+            target.audio.len(),
+            sids.len(),
+            target.subtitles.len()
+        );
+    }
+    let ids = |all: &[u64], keep: &[usize]| keep.iter().map(|&k| all[k].to_string()).collect::<Vec<_>>().join(",");
+    let mut cmd = crate::tools::command(mkvmerge);
+    cmd.arg("--gui-mode").arg("-o").arg(dest);
+    if plan.target_audio.is_empty() {
+        cmd.arg("--no-audio");
+    } else {
+        cmd.args(["--audio-tracks", &ids(&aids, &plan.target_audio)]);
+    }
+    if plan.target_subs.is_empty() {
+        cmd.arg("--no-subtitles");
+    } else {
+        cmd.args(["--subtitle-tracks", &ids(&sids, &plan.target_subs)]);
+    }
+    for (n, default) in audio_default_flags(plan) {
+        if n < plan.target_audio.len() {
+            cmd.args(["--default-track-flag", &format!("{}:{}", aids[plan.target_audio[n]], u8::from(default))]);
+        }
+    }
+    cmd.arg(&target.path);
+    for s in sides {
+        if let Some(l) = &s.language {
+            cmd.args(["--language", &format!("0:{l}")]);
+        }
+        if let Some(t) = &s.title {
+            cmd.args(["--track-name", &format!("0:{t}")]);
+        }
+        cmd.args(["--default-track-flag", &format!("0:{}", u8::from(s.default))]);
+        if s.forced {
+            cmd.args(["--forced-display-flag", "0:1"]);
+        }
+        cmd.arg(&s.path);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("failed to start mkvmerge")?;
+    let err = drain_stderr(&mut child);
+    let mut msgs = Vec::new();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line?;
+        if let Some(p) = line.strip_prefix("#GUI#progress ") {
+            if let Ok(p) = p.trim().trim_end_matches('%').parse::<f64>() {
+                progress.fraction(p / 100.0);
+            }
+        } else if line.starts_with("#GUI#error") || line.starts_with("#GUI#warning") {
+            msgs.push(line);
+        }
+        if progress.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Cancelled.into());
+        }
+    }
+    let status = child.wait()?;
+    // mkvmerge: 0 ok, 1 warnings (output written), 2 error.
+    if status.code().is_none_or(|c| c >= 2) {
+        bail!("mkvmerge failed: {} {}", msgs.join("; "), err.join().unwrap_or_default().trim());
+    }
+    for m in msgs.iter().filter(|m| m.starts_with("#GUI#warning")) {
+        progress.info(&format!("mkvmerge: {}", m.trim_start_matches("#GUI#warning ")));
     }
     progress.fraction(1.0);
     Ok(())
@@ -299,34 +598,45 @@ pub fn encoder_delay(codec: Codec) -> i64 {
     }
 }
 
-/// Read stretched donor PCM, write target-timeline PCM starting `skip` frames in (encoder
-/// priming compensation). Returns whether the donor stream was read to its end.
+/// Target frames to produce, and where the PCM sources start.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    /// First target frame written (a full render starts `encoder_delay` frames in).
+    pub start: i64,
+    /// One past the last target frame.
+    pub end: i64,
+    /// Stretched-donor frame index of the first frame the donor source delivers.
+    pub src_base: i64,
+    /// Target frame index of the first frame the fill source delivers.
+    pub fill_base: i64,
+}
+
+/// Read stretched donor PCM, write target-timeline PCM for `w`. Returns whether the donor stream
+/// was read to its end.
 #[allow(clippy::too_many_arguments)]
-fn route(
-    plan: &Plan,
+pub fn route(
+    dp: &DonorPlan,
     rate: u32,
     ch: usize,
-    duration: f64,
-    skip: i64,
+    w: Window,
     src: impl Read,
     fill: Option<impl Read>,
     dst: impl Write,
     progress: &dyn Progress,
 ) -> Result<bool> {
     let r = rate as f64;
-    let total = (duration * r).ceil() as i64;
     // Segment boundaries and offsets in frames.
     let segs: Vec<(i64, i64)> =
-        plan.segments.iter().map(|s| ((s.start * r).round() as i64, (s.offset * r).round() as i64)).collect();
+        dp.segments.iter().map(|s| ((s.start * r).round() as i64, (s.offset * r).round() as i64)).collect();
     if segs.is_empty() {
         bail!("plan has no segments");
     }
     let xf = ((CROSSFADE * r) as i64).max(1);
-    let mut src = Source::new(src, ch, (KEEP_BACK * r) as i64);
-    let mut fill = fill.map(|f| Source::new(f, ch, (KEEP_BACK * r) as i64));
-    let gain = 10f32.powf(plan.fill_gain_db as f32 / 20.0);
+    let mut src = Source::new(src, ch, (KEEP_BACK * r) as i64, w.src_base);
+    let mut fill = fill.map(|f| Source::new(f, ch, (KEEP_BACK * r) as i64, w.fill_base));
+    let gain = 10f32.powf(dp.fill_gain_db as f32 / 20.0);
     let gaps: Vec<(i64, i64)> =
-        plan.gaps.iter().map(|g| ((g.start * r).round() as i64, (g.end * r).round() as i64)).collect();
+        dp.gaps.iter().map(|g| ((g.start * r).round() as i64, (g.end * r).round() as i64)).collect();
     let mut out = BufWriter::with_capacity(1 << 20, dst);
     let mut frame = vec![0f32; ch];
     let mut a = vec![0f32; ch];
@@ -334,7 +644,8 @@ fn route(
     let mut seg = 0usize;
     let mut gi = 0usize;
     let mut bytes = Vec::with_capacity(ch * 4);
-    for n in skip.min(total)..total {
+    let total = (w.end - w.start).max(1);
+    for n in w.start..w.end {
         while seg + 1 < segs.len() && n >= segs[seg + 1].0 {
             seg += 1;
         }
@@ -352,31 +663,31 @@ fn route(
         let after_gap = gaps.iter().any(|g| g.1 == segs[seg].0);
         if seg > 0 && n - segs[seg].0 < xf && off == segs[seg].1 && !after_gap {
             src.read_frame(n - segs[seg - 1].1, &mut a)?;
-            let w = (n - segs[seg].0) as f32 / xf as f32;
+            let wt = (n - segs[seg].0) as f32 / xf as f32;
             for (f, x) in frame.iter_mut().zip(&a) {
-                *f = *f * w + *x * (1.0 - w);
+                *f = *f * wt + *x * (1.0 - wt);
             }
         }
         if in_gap {
             let (gs, ge) = gaps[gi];
             // Weight of the gap content: ramps over `xf` at both edges (none at the file start).
-            let w = (((n - gs) as f32 / xf as f32).min((ge - n) as f32 / xf as f32)).clamp(0.0, 1.0);
-            let w = if gs <= skip { ((ge - n) as f32 / xf as f32).clamp(0.0, 1.0) } else { w };
+            let wt = (((n - gs) as f32 / xf as f32).min((ge - n) as f32 / xf as f32)).clamp(0.0, 1.0);
+            let wt = if gs <= 0 { ((ge - n) as f32 / xf as f32).clamp(0.0, 1.0) } else { wt };
             match fill.as_mut() {
                 Some(fs) => fs.read_frame(n, &mut f)?,
                 None => f.fill(0.0),
             }
             for (x, y) in frame.iter_mut().zip(&f) {
-                *x = (*x * (1.0 - w) + y * gain * w).clamp(-1.0, 1.0);
+                *x = (*x * (1.0 - wt) + y * gain * wt).clamp(-1.0, 1.0);
             }
         }
         bytes.clear();
         for x in &frame {
             bytes.extend_from_slice(&x.to_le_bytes());
         }
-        out.write_all(&bytes).context("writing to ffmpeg mux")?;
-        if n % (rate as i64 * 30) == 0 {
-            progress.fraction(n as f64 / total as f64);
+        out.write_all(&bytes).context("writing PCM to ffmpeg")?;
+        if (n - w.start) % (rate as i64 * 30) == 0 {
+            progress.fraction((n - w.start) as f64 / total as f64);
             progress.check()?;
         }
     }
@@ -396,8 +707,8 @@ struct Source<R: Read> {
 }
 
 impl<R: Read> Source<R> {
-    fn new(r: R, ch: usize, keep: i64) -> Self {
-        Source { r: BufReader::with_capacity(1 << 20, r), ch, keep, base: 0, buf: Vec::new(), eof: false }
+    fn new(r: R, ch: usize, keep: i64, base: i64) -> Self {
+        Source { r: BufReader::with_capacity(1 << 20, r), ch, keep, base, buf: Vec::new(), eof: false }
     }
 
     fn frames(&self) -> i64 {
@@ -456,6 +767,25 @@ mod tests {
     use crate::Rational;
     use crate::plan::PlanSegment;
 
+    fn dp(segments: Vec<PlanSegment>, gaps: Vec<crate::analyze::Gap>) -> DonorPlan {
+        DonorPlan {
+            donor: "d".into(),
+            target_ref_track: 0,
+            speed: Speed::ONE,
+            segments,
+            nudge: 0.0,
+            fill: !gaps.is_empty(),
+            gaps,
+            fill_gain_db: 0.0,
+            audio: vec![],
+            subs: vec![],
+        }
+    }
+
+    fn pcm(v: &[u8]) -> Vec<f32> {
+        v.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    }
+
     #[test]
     fn exact_stretch_filters() {
         let f = |n, d| stretch_filter(Speed::exact(Rational::new(n, d)), 44100).unwrap();
@@ -472,31 +802,15 @@ mod tests {
         // frames 5..10 have no dub and take the original.
         let v = |base: f32| -> Vec<u8> { (0..100).flat_map(|i| (base + i as f32 / 1000.0).to_le_bytes()).collect() };
         let (src, orig) = (v(0.0), v(0.5));
-        let plan = Plan {
-            target: "t".into(),
-            donor: "d".into(),
-            donor_track: 0,
-            target_ref_track: 0,
-            speed: Speed::ONE,
-            segments: vec![PlanSegment { start: 0.0, offset: 0.0 }, PlanSegment { start: 10.0, offset: 5.0 }],
-            language: None,
-            title: None,
-            output: "o".into(),
-            codec: Codec::Flac,
-            codec_reason: String::new(),
-            bitrate: None,
-            sample_rate: 1,
-            default: false,
-            nudge: 0.0,
-            gaps: vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0 }],
-            fill: true,
-            fill_gain_db: 0.0,
-        };
+        let plan = dp(
+            vec![PlanSegment { start: 0.0, offset: 0.0 }, PlanSegment { start: 10.0, offset: 5.0 }],
+            vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0, by_video: false }],
+        );
         let mut out = Vec::new();
-        route(&plan, 1, 1, 13.0, 0, &src[..], Some(&orig[..]), &mut out, &crate::progress::Silent).unwrap();
-        let got: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let w = Window { start: 0, end: 13, src_base: 0, fill_base: 0 };
+        route(&plan, 1, 1, w, &src[..], Some(&orig[..]), &mut out, &crate::progress::Silent).unwrap();
         let want = [0.000, 0.001, 0.002, 0.003, 0.004, 0.005, 0.506, 0.507, 0.508, 0.509, 0.005, 0.006, 0.007];
-        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        for (i, (g, w)) in pcm(&out).iter().zip(want).enumerate() {
             assert!((g - w).abs() < 1e-6, "frame {i}: {g} != {w}");
         }
     }
@@ -505,32 +819,43 @@ mod tests {
     fn routes_segments_with_offsets() {
         // Mono source counting 0..100; offset +2 frames, then -3 frames from frame 10.
         let src: Vec<u8> = (0..100).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        let plan = Plan {
-            target: "t".into(),
-            donor: "d".into(),
-            donor_track: 0,
-            target_ref_track: 0,
-            speed: Speed::ONE,
-            segments: vec![PlanSegment { start: 0.0, offset: 2.0 }, PlanSegment { start: 10.0, offset: -3.0 }],
-            language: None,
-            title: None,
-            output: "o".into(),
-            codec: Codec::Flac,
-            codec_reason: String::new(),
-            bitrate: None,
-            sample_rate: 1,
-            default: false,
-            nudge: 0.0,
-            gaps: vec![],
-            fill: false,
-            fill_gain_db: 0.0,
-        };
+        let plan = dp(vec![PlanSegment { start: 0.0, offset: 2.0 }, PlanSegment { start: 10.0, offset: -3.0 }], vec![]);
         let mut out = Vec::new();
-        route(&plan, 1, 1, 14.0, 0, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
-        let v: Vec<f32> = out.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let w = Window { start: 0, end: 14, src_base: 0, fill_base: 0 };
+        route(&plan, 1, 1, w, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
+        let v = pcm(&out);
         assert_eq!(&v[..4], &[0.0, 0.0, 0.0, 1.0]);
         assert_eq!(v[9], 7.0);
         assert_eq!(v[10], 6.0 * 0.0 + 8.0); // first crossfade frame: all old segment (n-2 = 8)
         assert_eq!(v[13], 16.0);
+    }
+
+    #[test]
+    fn routes_a_window_from_a_seeked_source() {
+        // The same plan, rendered only for frames 12..14 from a source that starts at frame 10.
+        let src: Vec<u8> = (10..100).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let plan = dp(vec![PlanSegment { start: 0.0, offset: 2.0 }, PlanSegment { start: 10.0, offset: -3.0 }], vec![]);
+        let mut out = Vec::new();
+        let w = Window { start: 12, end: 14, src_base: 10, fill_base: 0 };
+        route(&plan, 1, 1, w, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
+        assert_eq!(pcm(&out), vec![15.0, 16.0]);
+    }
+
+    #[test]
+    fn retimes_subtitles_piecewise() {
+        let plan = dp(vec![PlanSegment { start: 0.0, offset: 1.0 }, PlanSegment { start: 6.0, offset: 2.0 }], vec![]);
+        // Donor 4 s and later play with offset 2.
+        assert_eq!(plan.donor_runs()[1].0, 4.0);
+        assert!((plan.donor_to_target(3.0) - 4.0).abs() < 1e-9);
+        assert!((plan.donor_to_target(10.0) - 12.0).abs() < 1e-9);
+        let e = retime_expr(&plan);
+        assert!(e.starts_with("setts=ts=max(0\\,if(gte(TS*TB\\,4.000000)"), "{e}");
+    }
+
+    #[test]
+    fn output_names_list_the_languages() {
+        let p = default_output(Path::new("/m/Film.mkv"), &["ger", "fre"]);
+        assert_eq!(p, Path::new("/m/Film.ger.fre.mkv"));
+        assert_eq!(default_output(Path::new("/m/Film.mp4"), &[]), Path::new("/m/Film.dub.mkv"));
     }
 }

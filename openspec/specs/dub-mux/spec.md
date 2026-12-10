@@ -1,19 +1,52 @@
 # dub-mux Specification
 
 ## Purpose
-Add the donor track to a copy of the target, placed per the plan, without re-encoding the video.
+Add tracks from one or more donors to a copy of the target, each placed per its donor's plan,
+without re-encoding the video.
 
 ## Requirements
 
-### Requirement: Video and existing streams are copied untouched
+### Requirement: Video and kept streams are copied untouched
 
-The output SHALL contain every target stream except data streams and embedded cover images,
-stream-copied (`mov_text` converted to SRT, disc PCM to FLAC), plus the new audio track as the last
-audio track (language ISO 639-2/B, title).
+The output SHALL contain the target's video, the kept target audio and subtitle tracks (default:
+all), attachments and chapters, stream-copied (`mov_text` converted to SRT, disc PCM to FLAC; data
+streams and embedded cover images dropped), then the added audio tracks after the kept audio and the
+added subtitles after the kept subtitles, each with language (ISO 639-2/B) and title.
 
 #### Scenario: Muxing into Matroska
 - **WHEN** `driftless mux TARGET DONOR` succeeds
 - **THEN** the output is Matroska with the target's video stream unchanged and one more audio track
+
+### Requirement: Several donors, chosen tracks, one output
+
+Any number of donors SHALL be analyzed against the target separately and contribute to one output.
+Per donor the user SHALL choose audio and subtitle tracks to add (default: the first audio language
+the target lacks); per target the audio and subtitle tracks to keep. Each added track is rendered to
+a hidden sidecar first; sidecars SHALL be removed in every case.
+
+#### Scenario: Dub from one release, subtitles from another
+- **WHEN** `driftless mux T D1 D2 --add D1:a0 --add D2:s0`
+- **THEN** the output has the target's tracks, D1's audio placed by D1's map and D2's subtitles
+  retimed by D2's map
+
+### Requirement: Subtitles are retimed
+
+Added subtitles SHALL be mapped onto the target timeline with their donor's speed and every edit
+step (piecewise, `setts`), as text or image subtitles alike; events mapped before 0 are clamped.
+
+#### Scenario: Known event times
+- **WHEN** a donor subtitle event sits at donor time 4000 s and the plan maps it to target 4006.97 s
+- **THEN** the output event starts at 4006.97 s
+
+### Requirement: Muxer choice
+
+`auto` SHALL use mkvmerge when it is installed (PATH, next to the executable, `DRIFTLESS_MKVMERGE`,
+or MKVToolNix's default Windows folder) and the target is Matroska, else ffmpeg. Both muxers SHALL
+produce the same track layout; mkvmerge warnings are reported, its errors fail the mux.
+
+#### Scenario: Matroska target with MKVToolNix installed
+- **WHEN** the target is .mkv and mkvmerge is found
+- **THEN** the plan names mkvmerge and the output passes the same verification
 
 ### Requirement: Codec choice
 
@@ -29,8 +62,9 @@ selectable; `copy` SHALL be refused when its conditions do not hold. Re-encoded 
 
 ### Requirement: Track flags and manual nudge
 
-`--default` SHALL make the new track the default audio track, clearing only the default flag of the
-others. `--nudge-ms` SHALL shift every segment offset, and verification SHALL expect that shift.
+`--default` SHALL make the first added (or a named) audio track the default, clearing only the
+default flag of the others. `--nudge-ms` SHALL shift every segment offset of all or one donor, and
+verification SHALL expect that shift.
 
 #### Scenario: Nudge is not a verification failure
 - **WHEN** the dub is muxed with `--nudge-ms 40`

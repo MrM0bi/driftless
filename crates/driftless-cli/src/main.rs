@@ -6,7 +6,10 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use driftless_core::analyze::{self, AnalyzeOptions};
 use driftless_core::pipeline::{self, MuxOptions};
-use driftless_core::{Codec, Event, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
+use driftless_core::plan::{
+    ALL_TRACKS, DefaultAudio, DonorOptions, Kind, Muxer, Source, TrackId, TrackNames, parse_list,
+};
+use driftless_core::{Analysis, Codec, Event, MediaInfo, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
 use driftless_core::{report, verify};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
@@ -32,7 +35,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Measure offset and speed between target and donor (read-only); print the offset curve and plan.
+    /// Measure offset and speed of each donor against the target (read-only); print the curves and the plan.
     Analyze {
         #[command(flatten)]
         common: Common,
@@ -42,7 +45,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Analyze, add the donor track to a copy of the target, and verify the result.
+    /// Analyze, add donor tracks to a copy of the target, and verify the result.
     Mux {
         #[command(flatten)]
         common: Common,
@@ -69,11 +72,29 @@ enum Cmd {
         expect_ms: f64,
         #[arg(long, default_value_t = 40.0)]
         threshold_ms: f64,
-        /// Also prove the copied streams are bit-identical (reads both files completely).
-        #[arg(long)]
-        integrity: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Pair targets with donors from folders (by S01E02 or film title), mux and verify each pair.
+    /// Targets that already have the dub's language, or whose output exists, are skipped.
+    Batch {
+        /// Folder with the targets.
+        targets: PathBuf,
+        /// One or more folders with donors (D1, D2, ... in this order).
+        #[arg(required = true, num_args = 1..)]
+        donor_dirs: Vec<PathBuf>,
+        /// Write outputs into this folder (default: next to each target).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Show the pairing and what would happen, without analyzing or writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        an: AnalysisOpts,
+        #[command(flatten)]
+        track: TrackOpts,
+        #[command(flatten)]
+        out: OutputOpts,
     },
     /// Interactive terminal UI (the default without a subcommand).
     Tui {
@@ -88,14 +109,18 @@ enum Cmd {
 struct Common {
     /// The release whose video is kept.
     target: PathBuf,
-    /// The release (or audio file) carrying the dub.
-    donor: PathBuf,
+    /// One or more releases (or audio files) carrying dubs or subtitles.
+    #[arg(required = true, num_args = 1..)]
+    donors: Vec<PathBuf>,
+    #[command(flatten)]
+    an: AnalysisOpts,
+}
+
+#[derive(Args)]
+struct AnalysisOpts {
     /// Target audio track used as reference (0-based among audio tracks).
     #[arg(long)]
     target_track: Option<usize>,
-    /// Donor audio track to add (default: the first language the target lacks).
-    #[arg(long)]
-    donor_track: Option<usize>,
     /// Donor audio track used for analysis (default: same language as the target reference, else the dub).
     #[arg(long)]
     ref_track: Option<usize>,
@@ -108,24 +133,34 @@ struct Common {
     /// Do not read or write the envelope cache.
     #[arg(long)]
     no_cache: bool,
-    /// Use one offset for the whole film even when edit steps were detected.
+    /// Use one offset per donor even when edit steps were detected.
     #[arg(long)]
     linear: bool,
 }
 
-/// How the new track is written.
+/// Which tracks go into the output and how the added ones are written.
 #[derive(Args)]
 struct TrackOpts {
-    /// Output file (Matroska). Default: `<target>.<lang>.mkv` next to the target.
+    /// Output file (Matroska). Default: `<target>.<langs>.mkv` next to the target.
     #[arg(long, short)]
     output: Option<PathBuf>,
-    /// Language of the added track (any ISO 639 form: de, deu, ger, German).
+    /// Donor track to add, e.g. D1:a0 (audio 0 of the first donor) or D2:s1 (subtitles); repeatable.
+    /// A donor without --add contributes its automatic pick: the first audio language the target lacks.
+    #[arg(long, short = 'a', value_parser = parse_track)]
+    add: Vec<TrackId>,
+    /// Target audio tracks to keep: all, none, or a list like 0,2.
+    #[arg(long, default_value = "all", value_parser = parse_keep)]
+    keep_audio: Keep,
+    /// Target subtitle tracks to keep: all, none, or a list like 0,2.
+    #[arg(long, default_value = "all", value_parser = parse_keep)]
+    keep_subs: Keep,
+    /// Language of added tracks (any ISO 639 form): `ger` for every added audio track, or `D1:a0=ger`.
     #[arg(long)]
-    lang: Option<String>,
-    /// Title of the added track. Default: the language name.
+    lang: Vec<String>,
+    /// Title of added tracks: `German` or `D1:a0=German`. Default: the source title or language name.
     #[arg(long)]
-    title: Option<String>,
-    /// Codec: auto (copy when no stretch/splice is needed, else flac), copy, flac, aac, ac3, eac3, opus.
+    title: Vec<String>,
+    /// Codec of added audio: auto (copy when no stretch/splice is needed, else flac), copy, flac, aac, ac3, eac3, opus.
     #[arg(long, default_value = "auto", value_parser = ["auto", "copy", "flac", "aac", "ac3", "eac3", "opus"])]
     codec: String,
     /// Bitrate for lossy codecs (default ~96k per channel).
@@ -134,15 +169,32 @@ struct TrackOpts {
     /// Sample rate of a re-encoded track; 0 keeps the donor's.
     #[arg(long, default_value_t = 48_000)]
     sample_rate: u32,
-    /// Make the new track the default audio track (clears only the default flag of the others).
-    #[arg(long)]
-    default: bool,
-    /// Manual adjustment in milliseconds on top of the measurement (positive delays the new track).
-    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-    nudge_ms: f64,
+    /// Make a track the default audio: no value = the first added audio track, or e.g. D1:a0, T:a1.
+    #[arg(long, num_args = 0..=1, default_missing_value = "new")]
+    default: Option<String>,
+    /// Manual adjustment in ms on top of the measurement (positive delays): `40` for every donor or `D2=40`.
+    #[arg(long, allow_negative_numbers = true)]
+    nudge_ms: Vec<String>,
     /// Leave stretches without dub silent instead of filling them with the original audio.
     #[arg(long)]
     no_fill: bool,
+    /// Muxer: auto (mkvmerge for Matroska targets when installed, else ffmpeg), ffmpeg, mkvmerge.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "ffmpeg", "mkvmerge"])]
+    muxer: String,
+}
+
+#[derive(Clone)]
+struct Keep(Option<Vec<usize>>);
+
+fn parse_keep(s: &str) -> Result<Keep, String> {
+    parse_list(s).map(Keep).ok_or_else(|| format!("expected all, none or a list like 0,2: {s}"))
+}
+
+fn parse_track(s: &str) -> Result<TrackId, String> {
+    match TrackId::parse(s) {
+        Some(t) if t.source != Source::Target => Ok(t),
+        _ => Err(format!("expected a donor track like D1:a0 or D2:s1: {s}")),
+    }
 }
 
 #[derive(Args)]
@@ -268,10 +320,12 @@ fn main() {
     }
 }
 
-fn analyze_opts(c: &Common) -> AnalyzeOptions {
+fn analyze_opts(c: &AnalysisOpts, t: &TrackOpts, donor: usize) -> AnalyzeOptions {
+    // The first added audio track of this donor is the one edit steps are cut quietly for.
+    let dub = t.add.iter().find(|x| x.source == Source::Donor(donor) && x.kind == Kind::Audio).map(|x| x.order);
     AnalyzeOptions {
         target_track: c.target_track,
-        dub_track: c.donor_track,
+        dub_track: dub,
         ref_track: c.ref_track,
         force_speed: c.speed,
         probe_step: c.step,
@@ -280,19 +334,126 @@ fn analyze_opts(c: &Common) -> AnalyzeOptions {
     }
 }
 
-fn plan_opts(c: &Common, t: TrackOpts) -> PlanOptions {
-    PlanOptions {
-        dub_track: c.donor_track,
-        language: t.lang,
-        title: t.title,
-        output: t.output,
-        linear: c.linear,
+/// `value` or `KEY=value`; returns (key, value).
+fn keyed(s: &str) -> (Option<&str>, &str) {
+    match s.split_once('=') {
+        Some((k, v)) => (Some(k.trim()), v.trim()),
+        None => (None, s.trim()),
+    }
+}
+
+fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) -> Result<PlanOptions> {
+    let mut donors: Vec<DonorOptions> = (0..n_donors)
+        .map(|i| {
+            let mine: Vec<&TrackId> = t.add.iter().filter(|x| x.source == Source::Donor(i)).collect();
+            DonorOptions {
+                audio: if mine.is_empty() {
+                    None
+                } else {
+                    Some(mine.iter().filter(|x| x.kind == Kind::Audio).map(|x| x.order).collect())
+                },
+                subs: mine.iter().filter(|x| x.kind == Kind::Subtitle).map(|x| x.order).collect(),
+                names: vec![],
+                nudge: 0.0,
+                linear: c.linear,
+            }
+        })
+        .collect();
+    if let Some(bad) = t.add.iter().find(|x| matches!(x.source, Source::Donor(i) if i >= n_donors)) {
+        bail!("--add {}: there are only {n_donors} donor(s)", bad.label());
+    }
+    for n in &t.nudge_ms {
+        let (k, v) = keyed(n);
+        let ms: f64 = v.parse().map_err(|_| anyhow::anyhow!("--nudge-ms {n}: not a number"))?;
+        match k {
+            None => donors.iter_mut().for_each(|d| d.nudge = ms / 1000.0),
+            Some(k) => {
+                let i = k.trim_start_matches(['D', 'd']).parse::<usize>().ok().and_then(|i| i.checked_sub(1));
+                match i.and_then(|i| donors.get_mut(i)) {
+                    Some(d) => d.nudge = ms / 1000.0,
+                    None => bail!("--nudge-ms {n}: no donor {k}"),
+                }
+            }
+        }
+    }
+    // Language and title: keyed entries for one track, a plain value for every added audio track.
+    for (list, is_lang) in [(&t.lang, true), (&t.title, false)] {
+        for e in list {
+            let (k, v) = keyed(e);
+            let ids: Vec<TrackId> = match k {
+                Some(k) => vec![parse_track(k).map_err(|m| anyhow::anyhow!(m))?],
+                None => (0..n_donors).map(|i| TrackId::new(Source::Donor(i), Kind::Audio, ALL_TRACKS)).collect(),
+            };
+            for id in ids {
+                let Source::Donor(i) = id.source else { continue };
+                let Some(d) = donors.get_mut(i) else { bail!("{e}: no donor {}", i + 1) };
+                let entry = match d.names.iter_mut().find(|n| n.0 == id.kind && n.1 == id.order) {
+                    Some(x) => x,
+                    None => {
+                        d.names.push((id.kind, id.order, TrackNames::default()));
+                        d.names.last_mut().unwrap()
+                    }
+                };
+                if is_lang { entry.2.language = Some(v.to_string()) } else { entry.2.title = Some(v.to_string()) }
+            }
+        }
+    }
+    let default_audio = match t.default.as_deref() {
+        None => DefaultAudio::Keep,
+        Some("new") => DefaultAudio::FirstAdded,
+        Some(s) => DefaultAudio::Track(
+            TrackId::parse(s).ok_or_else(|| anyhow::anyhow!("--default {s}: expected e.g. D1:a0 or T:a1"))?,
+        ),
+    };
+    Ok(PlanOptions {
+        output: t.output.clone(),
+        target_audio: t.keep_audio.0.clone(),
+        target_subs: t.keep_subs.0.clone(),
+        donors,
         codec: Codec::parse(&t.codec),
-        bitrate: t.bitrate,
+        bitrate: t.bitrate.clone(),
         sample_rate: Some(t.sample_rate),
-        default: t.default,
-        nudge: t.nudge_ms / 1000.0,
+        default_audio,
         no_fill: t.no_fill,
+        muxer: Muxer::parse(&t.muxer),
+        mkvmerge_available: tools.mkvmerge.is_some(),
+    })
+}
+
+fn build_plan(t: &MediaInfo, donors: &[(Analysis, MediaInfo)], o: PlanOptions) -> Result<Plan> {
+    let pairs: Vec<(&Analysis, &MediaInfo)> = donors.iter().map(|(a, d)| (a, d)).collect();
+    Plan::build(t, &pairs, &o)
+}
+
+/// Probe target and donors, analyze each donor against the target.
+fn analyze_all(
+    tools: &Tools,
+    target: &std::path::Path,
+    donors: &[PathBuf],
+    an: &AnalysisOpts,
+    tr: &TrackOpts,
+    term: &Term,
+) -> Result<(MediaInfo, Vec<(Analysis, MediaInfo)>)> {
+    let t = probe(tools, target)?;
+    let mut out = Vec::new();
+    for (i, path) in donors.iter().enumerate() {
+        let d = probe(tools, path)?;
+        if donors.len() > 1 {
+            term.stage(&format!("donor {} of {}: {}", i + 1, donors.len(), d.name()));
+        }
+        let a = analyze::analyze(tools, &t, &d, &analyze_opts(an, tr, i), term)?;
+        out.push((a, d));
+    }
+    Ok((t, out))
+}
+
+fn print_analyses(donors: &[(Analysis, MediaInfo)]) {
+    for (i, (a, _)) in donors.iter().enumerate() {
+        if donors.len() > 1 {
+            println!("== donor {} ==", i + 1);
+        }
+        print(report::analysis_lines(a));
+        println!();
     }
 }
 
@@ -304,49 +465,48 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
     let tools = Tools::locate()?;
     match cmd {
         Cmd::Analyze { common, track, json } => {
-            let (t, d) = (probe(&tools, &common.target)?, probe(&tools, &common.donor)?);
-            let a = analyze::analyze(&tools, &t, &d, &analyze_opts(&common), term)?;
+            let (t, donors) = analyze_all(&tools, &common.target, &common.donors, &common.an, &track, term)?;
             term.done();
-            let plan = Plan::build(&a, &t, &d, &plan_opts(&common, track))?;
+            let plan = build_plan(&t, &donors, plan_opts(common.donors.len(), &common.an, &track, &tools)?)?;
+            let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
             if json {
-                println!("{}", serde_json::to_string_pretty(&json!({ "analysis": a, "plan": plan }))?);
+                let analyses: Vec<&Analysis> = donors.iter().map(|d| &d.0).collect();
+                println!("{}", serde_json::to_string_pretty(&json!({ "analyses": analyses, "plan": plan }))?);
             } else {
-                print(report::analysis_lines(&a));
-                println!();
-                print(report::plan_lines(&plan, &d));
+                print_analyses(&donors);
+                print(report::plan_lines(&plan, &t, &probes));
             }
             Ok(0)
         }
         Cmd::Mux { common, track, out } => {
-            let (t, d) = (probe(&tools, &common.target)?, probe(&tools, &common.donor)?);
-            let opts = analyze_opts(&common);
-            let mux_opts = MuxOptions {
-                threshold_ms: out.threshold_ms,
-                keep_failed: out.keep_failed,
-                force: out.force,
-                integrity: out.integrity,
-                cache_dir: opts.cache_dir.clone(),
-            };
+            let popts = plan_opts(common.donors.len(), &common.an, &track, &tools)?;
             // Fail on an existing output before spending minutes on analysis.
-            let popts = plan_opts(&common, track);
             if let Some(o) = &popts.output {
                 if o.exists() && !out.force {
                     bail!("{} exists (use --force to overwrite)", o.display());
                 }
             }
-            let a = analyze::analyze(&tools, &t, &d, &opts, term)?;
-            let plan = Plan::build(&a, &t, &d, &popts)?;
+            let mux_opts = MuxOptions {
+                threshold_ms: out.threshold_ms,
+                keep_failed: out.keep_failed,
+                force: out.force,
+                integrity: out.integrity,
+                cache_dir: if common.an.no_cache { None } else { decode::default_cache_dir() },
+            };
+            let (t, donors) = analyze_all(&tools, &common.target, &common.donors, &common.an, &track, term)?;
+            let plan = build_plan(&t, &donors, popts)?;
             pipeline::check_output(&plan, out.force)?;
             term.done();
-            print(report::analysis_lines(&a));
-            println!();
-            print(report::plan_lines(&plan, &d));
-            let r = pipeline::mux_and_verify(&tools, &plan, &t, &d, &mux_opts, term)?;
+            let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
+            print_analyses(&donors);
+            print(report::plan_lines(&plan, &t, &probes));
+            let r = pipeline::mux_and_verify(&tools, &plan, &t, &probes, &mux_opts, term)?;
             term.done();
             println!();
             print(report::verification_lines(&r.verification));
             if let Some(path) = &out.report {
-                let body = json!({ "analysis": a, "plan": plan, "verification": r.verification });
+                let analyses: Vec<&Analysis> = donors.iter().map(|d| &d.0).collect();
+                let body = json!({ "analyses": analyses, "plan": plan, "verification": r.verification });
                 std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
             }
             match (&r.file, r.pass) {
@@ -356,30 +516,25 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
             }
             Ok(if r.pass { 0 } else { 2 })
         }
-        Cmd::Verify { output, target, track, target_track, expect_ms, threshold_ms, integrity, json } => {
+        Cmd::Verify { output, target, track, target_track, expect_ms, threshold_ms, json } => {
             let t = probe(&tools, &target)?;
             let o = probe(&tools, &output)?;
             let ref_track = analyze::pick_target_track(&t, target_track)?;
             let new = track.unwrap_or(o.audio.len().saturating_sub(1));
-            let lang = o.audio.get(new).and_then(|a| a.language.clone());
-            let cache = decode::default_cache_dir();
-            let mut v = verify::verify(
-                &tools,
-                &output,
-                &t,
-                ref_track,
-                new,
-                lang.as_deref(),
-                expect_ms / 1000.0,
-                threshold_ms,
-                cache.as_deref(),
-                term,
-            )?;
-            if integrity {
-                let c = verify::integrity(&tools, &t, &output, term)?;
-                v.pass &= c.pass;
-                v.checks.push(c);
-            }
+            let exp = verify::Expected {
+                audio_tracks: o.audio.len(),
+                sub_tracks: o.subtitles.len(),
+                new_audio: vec![verify::ExpectedAudio {
+                    label: format!("a{new}"),
+                    output_track: new,
+                    ref_track,
+                    language: o.audio.get(new).and_then(|a| a.language.clone()),
+                    offset: expect_ms / 1000.0,
+                }],
+                new_subs: vec![],
+            };
+            let v =
+                verify::verify(&tools, &output, &t, &exp, threshold_ms, decode::default_cache_dir().as_deref(), term)?;
             term.done();
             if json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -389,6 +544,134 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
             }
             Ok(if v.pass { 0 } else { 2 })
         }
+        Cmd::Batch { targets, donor_dirs, out_dir, dry_run, an, track, out } => {
+            batch(&tools, &targets, &donor_dirs, out_dir.as_deref(), dry_run, &an, &track, &out, term)
+        }
         Cmd::Tui { .. } => unreachable!("handled in main"),
     }
+}
+
+/// Languages the automatic or chosen audio picks would add, per donor.
+fn added_languages(t: &MediaInfo, donors: &[MediaInfo], track: &TrackOpts) -> Vec<Option<String>> {
+    let mut v = Vec::new();
+    for (i, d) in donors.iter().enumerate() {
+        let chosen: Vec<usize> = track
+            .add
+            .iter()
+            .filter(|x| x.source == Source::Donor(i) && x.kind == Kind::Audio)
+            .map(|x| x.order)
+            .collect();
+        let picks = if chosen.is_empty() {
+            analyze::pick_dub_track(t, d, None).map(|x| vec![x]).unwrap_or_default()
+        } else {
+            chosen
+        };
+        v.extend(picks.iter().map(|&k| {
+            d.audio
+                .get(k)
+                .and_then(|a| a.language.clone())
+                .or_else(|| driftless_core::lang::guess_from_filename(&d.path).map(|l| l.bib.to_string()))
+        }));
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch(
+    tools: &Tools,
+    targets: &std::path::Path,
+    donor_dirs: &[PathBuf],
+    out_dir: Option<&std::path::Path>,
+    dry_run: bool,
+    an: &AnalysisOpts,
+    track: &TrackOpts,
+    out: &OutputOpts,
+    term: &Term,
+) -> Result<i32> {
+    use driftless_core::batch;
+    if track.output.is_some() {
+        bail!("batch writes one file per pair; use --out-dir instead of --output");
+    }
+    let t_files = batch::media_files(targets)?;
+    let d_files: Vec<Vec<PathBuf>> =
+        donor_dirs.iter().map(|d| batch::media_files(d)).collect::<std::io::Result<_>>()?;
+    let (pairs, unpaired) = batch::pair(&t_files, &d_files);
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    for u in &unpaired {
+        rows.push((report::name(&u.target), "unpaired".into(), u.reason.clone()));
+    }
+    let mut code = 0;
+    for (n, p) in pairs.iter().enumerate() {
+        let name = report::name(&p.target);
+        term.stage(&format!("[{}/{}] {name}", n + 1, pairs.len()));
+        term.done();
+        let res = (|| -> Result<(String, String)> {
+            let t = probe(tools, &p.target)?;
+            let ds: Vec<MediaInfo> = p.donors.iter().map(|d| probe(tools, d)).collect::<Result<_>>()?;
+            let langs = added_languages(&t, &ds, track);
+            let have: Vec<&str> = t.audio.iter().filter_map(|a| a.language.as_deref()).collect();
+            if !langs.is_empty() && langs.iter().all(|l| l.as_deref().is_some_and(|l| have.contains(&l))) {
+                let l: Vec<&str> = langs.iter().flatten().map(|s| s.as_str()).collect();
+                return Ok(("skip".into(), format!("target already has {}", l.join(", "))));
+            }
+            let mut popts = plan_opts(p.donors.len(), an, track, tools)?;
+            let lang_tags: Vec<&str> = langs.iter().flatten().map(|s| s.as_str()).collect();
+            let default_out = driftless_core::mux::default_output(&p.target, &lang_tags);
+            let output = match out_dir {
+                Some(d) => d.join(default_out.file_name().unwrap_or_default()),
+                None => default_out,
+            };
+            if output.exists() && !out.force {
+                return Ok(("skip".into(), format!("{} exists", report::name(&output))));
+            }
+            let donors_str: Vec<String> = p.donors.iter().map(|d| report::name(d)).collect();
+            if dry_run {
+                return Ok(("would mux".into(), format!("+ {} -> {}", donors_str.join(" + "), output.display())));
+            }
+            popts.output = Some(output);
+            let (t, donors) = analyze_all(tools, &p.target, &p.donors, an, track, term)?;
+            let plan = build_plan(&t, &donors, popts)?;
+            let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
+            let mux_opts = MuxOptions {
+                threshold_ms: out.threshold_ms,
+                keep_failed: out.keep_failed,
+                force: out.force,
+                integrity: out.integrity,
+                cache_dir: if an.no_cache { None } else { decode::default_cache_dir() },
+            };
+            let r = pipeline::mux_and_verify(tools, &plan, &t, &probes, &mux_opts, term)?;
+            term.done();
+            let detail = r
+                .verification
+                .tracks
+                .iter()
+                .map(|x| format!("{} median {:.1} ms", x.label, x.stats.median_abs_ms))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok((if r.pass { "PASS".into() } else { "FAIL".into() }, detail))
+        })();
+        let (status, detail) = match res {
+            Ok(x) => x,
+            Err(e) if term.cancelled() => return Err(e),
+            Err(e) => ("error".into(), format!("{e:#}")),
+        };
+        term.done();
+        match status.as_str() {
+            "FAIL" => code = code.max(2),
+            "error" => code = code.max(1),
+            _ => {}
+        }
+        println!("{status:<9} {name}  {detail}");
+        rows.push((name, status, detail));
+    }
+    println!();
+    println!("{} pair(s), {} unpaired", pairs.len(), unpaired.len());
+    for (name, status, detail) in &rows {
+        println!("  {status:<9} {name}  {detail}");
+    }
+    if let Some(path) = &out.report {
+        let body: Vec<_> = rows.iter().map(|(n, s, d)| json!({ "file": n, "status": s, "detail": d })).collect();
+        std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
+    }
+    Ok(code)
 }

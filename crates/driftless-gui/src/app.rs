@@ -3,6 +3,7 @@
 
 use driftless_core::analyze::{self, Analysis, AnalyzeOptions, Probe};
 use driftless_core::pipeline::{self, MuxOptions, MuxResult};
+use driftless_core::plan::{ALL_TRACKS, DefaultAudio, DonorOptions, Kind, TrackNames};
 use driftless_core::probe::MediaInfo;
 use driftless_core::{Codec, Event, Plan, PlanOptions, Progress, Tools, probe, report};
 use eframe::egui;
@@ -282,18 +283,21 @@ impl App {
     }
 
     fn plan_options(&self) -> PlanOptions {
+        let language = Some(self.lang.trim()).filter(|s| !s.is_empty()).map(String::from);
         PlanOptions {
-            dub_track: self.dub_track,
-            language: Some(self.lang.trim()).filter(|s| !s.is_empty()).map(String::from),
-            title: None,
             output: Some(self.output.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
-            linear: self.linear,
+            donors: vec![DonorOptions {
+                audio: self.dub_track.map(|t| vec![t]),
+                subs: vec![],
+                names: vec![(Kind::Audio, ALL_TRACKS, TrackNames { language, title: None })],
+                nudge: self.nudge_ms / 1000.0,
+                linear: self.linear,
+            }],
             codec: Codec::parse(self.codec_name()),
-            bitrate: None,
-            sample_rate: None,
-            default: self.settings.default,
-            nudge: self.nudge_ms / 1000.0,
+            default_audio: if self.settings.default { DefaultAudio::FirstAdded } else { DefaultAudio::Keep },
             no_fill: !self.settings.fill,
+            mkvmerge_available: self.tools.as_ref().is_ok_and(|t| t.mkvmerge.is_some()),
+            ..PlanOptions::default()
         }
     }
 
@@ -302,7 +306,7 @@ impl App {
         let (Some(a), Some(t), Some(d)) = (&self.analysis, self.info(Slot::Target), self.info(Slot::Donor)) else {
             return;
         };
-        self.plan = Some(Plan::build(a, t, d, &self.plan_options()).map_err(|e| format!("{e:#}")));
+        self.plan = Some(Plan::build(t, &[(a, d)], &self.plan_options()).map_err(|e| format!("{e:#}")));
         self.result = None;
     }
 
@@ -363,7 +367,7 @@ impl App {
         self.result = None;
         let p = self.progress();
         std::thread::spawn(move || {
-            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, &d, &opts, &p) {
+            let msg = match pipeline::mux_and_verify(&tools, &plan, &t, std::slice::from_ref(&d), &opts, &p) {
                 Ok(r) => Msg::Muxed(Box::new(r)),
                 Err(e) => Msg::Failed(format!("{e:#}")),
             };
@@ -558,8 +562,8 @@ mod tests {
         a.settings.codec = 3;
         a.settings.fill = false;
         let o = a.plan_options();
-        assert_eq!(o.language.as_deref(), Some("German"));
-        assert!((o.nudge - 0.040).abs() < 1e-12);
+        assert_eq!(o.donors[0].names[0].2.language.as_deref(), Some("German"));
+        assert!((o.donors[0].nudge - 0.040).abs() < 1e-12);
         assert_eq!(o.codec, Some(Codec::Aac));
         assert!(o.no_fill && o.output.is_none());
     }

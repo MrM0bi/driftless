@@ -54,6 +54,8 @@ pub struct AnalyzeOptions {
     /// Inlier tolerance of the line fit and step tolerance of the segmentation (seconds).
     pub tolerance: f64,
     pub cache_dir: Option<PathBuf>,
+    /// Place uncertain cut scenes by matching the pictures (when both files have video).
+    pub video_gaps: bool,
 }
 
 impl Default for AnalyzeOptions {
@@ -73,6 +75,7 @@ impl Default for AnalyzeOptions {
             min_ratio: 1.15,
             tolerance: 0.03,
             cache_dir: decode::default_cache_dir(),
+            video_gaps: true,
         }
     }
 }
@@ -166,6 +169,9 @@ pub struct Gap {
     /// ± seconds the position is uncertain (little shared sound at the edges); 0 for lead/tail.
     #[serde(default)]
     pub uncertainty: f64,
+    /// Placed by matching the donor's picture to the target's (frame-accurate).
+    #[serde(default)]
+    pub by_video: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -340,6 +346,9 @@ pub fn analyze(
     progress.stage("locating edit steps");
     let fd = if use_slope { warp(&detrend(&env_d.data, 250), speed.factor) } else { fd };
     let (mut segments, mut gaps) = segments(&probes, offset, span, &ft, &fd);
+    if opts.video_gaps && target.video.is_some() && donor.video.is_some() {
+        refine_gaps_by_video(tools, target, donor, speed.factor, &mut segments, &mut gaps, progress)?;
+    }
     let env_dub = if dub == d_track {
         env_d.clone()
     } else {
@@ -353,13 +362,16 @@ pub fn analyze(
     // Lead and tail: target time before the donor's first / after its last sample.
     if let Some(first) = segments.first() {
         if first.offset > GAP_MIN {
-            gaps.insert(0, Gap { start: 0.0, end: first.offset, kind: GapKind::Lead, uncertainty: 0.0 });
+            gaps.insert(
+                0,
+                Gap { start: 0.0, end: first.offset, kind: GapKind::Lead, uncertainty: 0.0, by_video: false },
+            );
         }
     }
     if let Some(last) = segments.last() {
         let end = env_dub.duration() / speed.factor + last.offset;
         if span - end > GAP_MIN {
-            gaps.push(Gap { start: end, end: span, kind: GapKind::Tail, uncertainty: 0.0 });
+            gaps.push(Gap { start: end, end: span, kind: GapKind::Tail, uncertainty: 0.0, by_video: false });
         }
     }
     let fill_gain_db = level_difference(&env_t.data, &dub_warped, &probes, &segments);
@@ -406,6 +418,54 @@ pub fn analyze(
         fill_gain_db,
         warnings,
     })
+}
+
+/// Place uncertain cut scenes frame-accurately by the picture; keep the audio placement when the
+/// pictures do not give a clear answer.
+fn refine_gaps_by_video(
+    tools: &Tools,
+    target: &MediaInfo,
+    donor: &MediaInfo,
+    speed: f64,
+    segments: &mut [Segment],
+    gaps: &mut [Gap],
+    progress: &dyn Progress,
+) -> Result<()> {
+    for g in gaps.iter_mut().filter(|g| g.kind == GapKind::Cut && g.uncertainty > 0.05) {
+        let Some(j) = segments.windows(2).position(|w| w[0].end == g.start && w[1].start == g.end) else { continue };
+        let (off1, off2) = (segments[j].offset, segments[j + 1].offset);
+        progress.stage(&format!("placing the cut scene near {} by the picture", crate::report::hms(g.start)));
+        let Some(p) = crate::video::place_cut(tools, target, donor, speed, off1, off2, g.start, g.end, progress)?
+        else {
+            continue;
+        };
+        if !crate::video::convincing(&p) {
+            progress.info(&format!(
+                "the pictures show no cut there (best {}: distance before {:.2}, after {:.2}); \
+                 keeping the audio placement",
+                crate::report::hms(p.start),
+                p.before,
+                p.after
+            ));
+            continue;
+        }
+        let len = off2 - off1;
+        progress.info(&format!(
+            "cut scene {} - {} placed by the picture (distance before {:.2}, after {:.2})",
+            crate::report::hms(p.start),
+            crate::report::hms(p.start + len),
+            p.before,
+            p.after
+        ));
+        g.start = p.start;
+        g.end = p.start + len;
+        g.uncertainty = 1.0 / target.fps().map(|f| f.to_f64()).unwrap_or(24.0);
+        g.by_video = true;
+        segments[j].end = g.start;
+        segments[j + 1].start = g.end;
+        segments[j + 1].located = g.end;
+    }
+    Ok(())
 }
 
 fn coarse_search(
@@ -591,7 +651,7 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
                 // offset is proven, the original audio (in sync by definition) fills the rest.
                 let (cut, uncertainty) = locate_gap(ft, fd, t0, t1, a, b, jump);
                 let (g0, g1) = ((cut - uncertainty).max(0.0), (cut + jump + uncertainty).min(span));
-                gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty });
+                gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty, by_video: false });
                 (g0, g1)
             } else {
                 let t = locate_step(ft, fd, prev.last, l.first, a, b);

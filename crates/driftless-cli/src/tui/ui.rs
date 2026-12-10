@@ -262,7 +262,7 @@ fn side(f: &mut Frame, app: &App, area: Rect) {
     } else if let Some(plan) = &app.plan {
         match plan {
             Ok(p) => {
-                if let (Some(a), Some(Ok(d))) = (&app.analysis, &app.donor_info) {
+                if let (Some(a), Some(Ok(t)), Some(Ok(d))) = (&app.analysis, &app.target_info, &app.donor_info) {
                     text.push(Line::from(format!("speed {}", a.speed.describe())).bold());
                     text.push(Line::from(report::stats_line("1 offset", &a.linear_stats)));
                     if a.segments.len() > 1 {
@@ -272,7 +272,7 @@ fn side(f: &mut Frame, app: &App, area: Rect) {
                         text.push(Line::styled(format!("! {w}"), Style::new().fg(Color::Yellow)));
                     }
                     text.push(Line::from(""));
-                    for l in report::plan_lines(p, d) {
+                    for l in report::plan_lines(p, t, std::slice::from_ref(d)) {
                         text.push(Line::from(l));
                     }
                     text.push(Line::from(""));
@@ -414,12 +414,15 @@ fn confirm(f: &mut Frame, app: &App, overwrite: bool) {
     f.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(format!("Write {}", plan.output.display())).bold(),
-        Line::from(format!(
-            "speed {}, {} segment(s), codec {:?}",
-            plan.speed.describe(),
-            plan.segments.len(),
-            plan.codec
-        )),
+        Line::from(match plan.donors.first() {
+            Some(d) => format!(
+                "speed {}, {} segment(s), codec {:?}",
+                d.speed.describe(),
+                d.segments.len(),
+                d.audio.first().map(|a| a.codec)
+            ),
+            None => String::new(),
+        }),
         Line::from("The video is copied, not re-encoded. The result is verified and"),
         Line::from("only kept if it passes."),
         Line::from(""),

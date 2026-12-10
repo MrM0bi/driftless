@@ -80,6 +80,18 @@ to repetitive credits music one period off.
   When several positions explain the evidence equally, the gap covers the whole range (the dub
   plays only where its offset is proven) and a warning names the spot. Backward jumps (the donor has
   extra content) are plain steps: the extra donor audio is skipped.
+- Gaps by picture: when both files have video, a cut gap placed with more than 0.05 s uncertainty is
+  searched again with the pictures (`video.rs`). Both files are decoded around the gap at their
+  frame rates as 128x72 grey frames; rows and columns dark in every frame (letterbox) are cropped,
+  the rest averaged to 32x18 and normalised per frame, so resolution, crop and grading differences
+  drop out. The donor is continuous across a cut scene, so for every candidate start `s` the target
+  before `s` is compared with the donor under the old offset and after `s + length` under the new
+  one; prefix sums make each candidate O(1). The picture lag between the releases (container delays,
+  a frame or two) is measured first on the frames outside the gap. The placement is accepted when
+  the 2 s on *both* sides match (mean cosine distance < 0.3) and the minimum is distinct; the gap
+  then sits on the target's picture cut, which is also the cut in target time (an editor cuts picture
+  and sound together). Southpaw's credits move 6.8 s in the audio only: the picture keeps matching
+  the old offset after the "gap", so the check reports no cut and the audio placement stays.
 - Lead and tail gaps: target time before the donor's first sample and after its last.
 - Quiet cut: a step (not a gap) then moves to the quietest 300 ms of the dub (both sides of the
   splice) within ±0.5 s, never past the probes that measured either offset, so a splice lands in a
@@ -88,43 +100,68 @@ to repetitive credits music one period off.
 
 ## 5. Render + mux
 
-Codec choice (`--codec auto`): when speed is 1, there is a single segment and the offset is not
-negative, the donor packets are stream-copied with shifted timestamps (`-itsoffset`), lossless and
-fast. Otherwise the dub is re-encoded: FLAC by default, AAC/AC3/E-AC3/Opus on request, at 48 kHz
-unless told otherwise.
+Every donor has its own map (speed, segments, gaps); any number of donors and of their audio and
+subtitle tracks go into one output, next to the kept target tracks. Each added track is rendered to
+a hidden sidecar on the target timeline first, then one mux copies everything together.
+
+Codec choice (`--codec auto`, per added audio track): when speed is 1, there is a single segment,
+the offset is not negative and nothing is filled, the donor packets are stream-copied with shifted
+timestamps (`-itsoffset`), lossless and fast. Otherwise the track is re-encoded: FLAC by default,
+AAC/AC3/E-AC3/Opus on request, at 48 kHz unless told otherwise.
 
 ```
-ffmpeg #1: donor track -> async/first_pts=0 -> exact stretch -> f32 PCM ─┐
-driftless: per output sample, pick the segment, read donor sample n - offset; 10 ms crossfade at steps
-ffmpeg #2: target (-map 0 -map -0:d, -c copy) + PCM -> FLAC -> output.partial.mkv
+audio:     ffmpeg (donor track -> async/first_pts=0 -> exact stretch -> f32 PCM)
+             -> driftless router (segment per sample, donor sample n - offset, 10 ms crossfades,
+                gap fill from a third ffmpeg) -> ffmpeg (encode) -> .<out>.partial.d0a0.mka
+copy:      ffmpeg -itsoffset <offset> -i donor -map 0:a:N -c copy -t <target duration> -> .mka
+subtitles: ffmpeg -copyts -i donor -map 0:s:N -bsf:s setts=<piecewise map> -> .<out>.partial.d1s0.mks
+mux:       ffmpeg -copyts (or mkvmerge): target video, kept audio, added audio, kept subtitles,
+           added subtitles, attachments, chapters -> .<out>.partial.mkv
 ```
 
 - Exact stretch for `p/q`: `aresample=B, asetrate=B*p/q, aresample=<donor rate>` with `B` a multiple
   of `q` near 48 kHz, so all rates are integers and the ratio is exact. Non-standard factors fall back
   to `atempo`.
-- The router places samples on the target timeline and stops at the target's duration.
+- The router places samples on the target timeline and stops at the target's duration. It also
+  renders any window of the timeline from a seeked source (`mux::Window`), which previews use.
 - Gaps are filled with the target's reference track (a third ffmpeg decodes it onto the dub's
   layout and rate), level-matched by the median dub/original level difference measured on the
   envelopes where both play, with 10 ms crossfades. `--no-fill` leaves them silent.
-- All target streams are copied; data streams and embedded cover images are dropped (Matroska cannot
-  hold the first, ffmpeg would turn the second into video tracks); `mov_text` subtitles become SRT;
-  DVD/Blu-ray PCM becomes FLAC. Chapters and global metadata come from the target.
-- The new track gets language (ISO 639-2/B) and title; with `--default` it becomes the default audio
-  track (only the default flag of the others is cleared; forced/comment flags stay).
-- The partial file is a dotfile, so media servers never pick up an unverified file.
+- Subtitles use the donor's map inverted to donor time: runs `(donor start, offset)` with
+  `target = donor / speed + offset`, written as one nested `setts` expression
+  (`if(gte(TS*TB,d),TS/s+o/TB,...)`, commas escaped as `\,`). Text and image subtitles alike;
+  events mapped before 0 are clamped; `mov_text` becomes SRT. Measured on Southpaw: five events
+  across all seven segments land within 0.3 ms of the map.
+- The final ffmpeg mux runs with `-copyts`: the sidecars already carry target-timeline timestamps,
+  and ffmpeg would otherwise shift every input to start at 0 (a copied track with a +11 s offset,
+  subtitles starting at their first event). mkvmerge keeps timestamps by itself.
+- Muxer: mkvmerge when installed and the target is Matroska (`--muxer auto`), else ffmpeg. Track ids
+  for mkvmerge come from `mkvmerge -J`; its warnings are reported, exit code 2 fails the mux.
+- Kept target streams are copied; data streams and embedded cover images are dropped (Matroska
+  cannot hold the first, ffmpeg would turn the second into video tracks); `mov_text` subtitles
+  become SRT; DVD/Blu-ray PCM becomes FLAC. Chapters, attachments and global metadata come from the
+  target.
+- Added tracks get language (ISO 639-2/B) and title; the chosen default audio track gets the default
+  flag (only the default flag of the others is cleared; forced/comment flags stay).
+- The partial file and the sidecars are dotfiles, so media servers never pick up an unverified file;
+  sidecars are removed in every case.
 
 ## 6. Verification
 
-The output's new track is decoded like any other track (container time, so a lost delay shows up)
-and probed against the target's reference track with speed 1 and offset 0, every 10 s.
+Every added audio track is decoded like any other track (container time, so a lost delay shows
+up) and probed against the target's reference track with speed 1 and offset 0, every 10 s.
 Pass requires all of:
 
-- audio track count = target + 1, video stream identical (codec, size, fps), language tag as planned,
-  duration within 2 s of the target;
-- at least 20 (and 25 % of) probes confident;
-- >= 90 % of confident probes within the threshold (default 40 ms) and the median within half of it.
+- audio and subtitle track counts as planned, video stream identical (codec, size, fps), every
+  added track's language tag as planned, duration within 2 s of the target;
+- interleaving: in four 8 s windows (10/35/60/85 % of the runtime) the packets are read with their
+  file positions; every packet of an added audio track must be within 2 s of the video packet
+  before it in the file (players read sequentially; audio far from its picture makes some TVs stall).
+  Measured: 0.34 s (Southpaw) and 0.27 s (The Wild Robot) with ffmpeg;
+- per added audio track: at least 20 (and 25 % of) probes confident; >= 90 % of confident probes
+  within the threshold (default 40 ms) and the median within half of it.
 
-With a nudge the expected offset is the nudge, not 0. `--integrity` adds a packet-hash comparison
-of every copied stream (target vs output).
+With a nudge the expected offset is the donor's nudge, not 0. `--integrity` adds a packet-hash
+comparison of every kept target stream (target vs output).
 
 On failure the partial output is deleted (or kept as `*.FAILED.mkv` with `--keep-failed`).

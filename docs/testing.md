@@ -74,7 +74,7 @@ donor 30:00 and 15 s of pink noise inserted at donor 66:40, then analyzes it:
 
 | File | Role | Facts |
 |------|------|-------|
-| `The Wild Robot_(2024)_WEBDL-2160p.mkv` | target | HEVC 23.976 fps, E-AC3 5.1 eng, 6106.72 s, subtitles |
+| `The Wild Robot_(2024)_WEBDL-2160p.mkv` | target | HEVC 23.976 fps, E-AC3 5.1 eng, 6106.72 s, no subtitles |
 | `The Wild Robot_DE.mp4` | donor | H.264 **24 fps**, AAC 2.0, 6101.17 s |
 
 The frame rates suggest slowing the donor by 1000/1001, but **the audio runs at the target's speed**:
@@ -108,3 +108,25 @@ Results (2026-12-09, Windows 11):
   22 probes (credits, one outlier) lie outside the default view and are counted above the plot.
 - **The Wild Robot, GUI** (smoke with `_OUT`): analysis, mux and verification in the GUI: **PASS**,
   99 % within 40 ms, median 0.2 ms, p95 0.4 ms (same as the Linux CLI); verify points plotted live.
+
+## Several donors, subtitles, muxers, picture-placed cuts (phase 5)
+
+Extra test files (outside the repo, rebuilt from the sets with ffmpeg; recipes in
+`crates/driftless-cli/tests/media.rs` and below):
+
+- `sp-donor-subs.mkv`: Southpaw DE audio plus an SRT with events at donor 100, 2000, 4000, 6000 and
+  7300 s.
+- `sp-donor-videocut.mkv`: Southpaw DE with donor 1800-1820 s removed from picture and sound
+  (480 px x264, FLAC).
+
+Results (2026-12-09):
+
+| Run | Result |
+|-----|--------|
+| Southpaw, sidecar pipeline, ffmpeg muxer (Linux) | PASS, median 0.3 ms, p95 5.0 ms; interleaving 0.34 s |
+| Wild Robot, copy path `--no-fill --nudge-ms 40` (Linux, ffmpeg) | PASS against +40 ms, median 0.7 ms; interleaving 0.27 s |
+| Southpaw + DE + `sp-donor-subs.mkv`, `--add D2:s0` (two donors, one output) | PASS; all five subtitle events within 0.3 ms of the plan's piecewise map (speed, seven segments, credits +17.833 s) |
+| Wild Robot copy path, mkvmerge (auto, Windows, MKVToolNix 103) | PASS, median 0.7 ms; interleaving 0.49 s |
+| Southpaw two donors + subtitles, `--muxer mkvmerge` (Windows) | PASS, median 0.3 ms; subtitle times identical to the ffmpeg run; interleaving 0.92 s |
+| `sp-donor-videocut.mkv` | cut scene placed by the picture at 1809.22 s (audio-side truth 1809.18 s, one frame); the audio alone gives ±14 s. The credits "gap" (audio-only shift) stays with the audio placement |
+| `batch` dry run, both sets symlinked into target/donor folders | both pairs found by title; language `ger` from the `_DE` file names |

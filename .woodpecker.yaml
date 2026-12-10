@@ -1,12 +1,15 @@
 # driftless CI: Woodpecker.
 # PRs and pushes to main: fmt, clippy, tests (Linux) and a Windows type-check (x86_64-pc-windows-gnu)
 # so the code keeps compiling for Windows. PRs additionally: conventional PR title.
-# No release automation yet (docs/implementation-checklist.md, phase 5).
+# Tags v*: the same checks, then release archives (Linux + Windows) attached to a GitHub release
+# (needs the repository secret github_token; docs/implementation-checklist.md, phase 5).
 
 when:
   - event: pull_request
   - event: push
     branch: main
+  - event: tag
+    ref: refs/tags/v*
 
 variables:
   - &rust rust:1
@@ -65,6 +68,33 @@ steps:
       - rustup target add x86_64-pc-windows-gnu
       - rustup component add clippy
       - cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+
+  release-build:
+    image: *rust
+    depends_on: [windows]
+    when:
+      event: tag
+    environment: *env
+    commands:
+      - apt-get update -qq && apt-get install -y -qq zip >/dev/null
+      - curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz | tar -xJ -C /tmp
+      - export PATH="/tmp/zig-x86_64-linux-0.14.1:$PATH"
+      - rustup target add x86_64-pc-windows-gnu
+      - cargo install --locked cargo-zigbuild
+      - scripts/release-build.sh "$CI_COMMIT_TAG"
+
+  release-publish:
+    image: alpine
+    depends_on: [release-build]
+    when:
+      event: tag
+    environment:
+      GITHUB_TOKEN:
+        from_secret: github_token
+      GITHUB_REPO: MrM0bi/driftless
+    commands:
+      - apk add --no-cache curl jq >/dev/null
+      - scripts/release-publish.sh "$CI_COMMIT_TAG"
 
   pr-title:
     image: alpine

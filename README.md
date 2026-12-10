@@ -39,6 +39,8 @@ driftless                                 # terminal UI: pick files, live offset
 driftless analyze TARGET DONOR            # read-only: candidates, offset curve, segments, plan
 driftless analyze TARGET DONOR --json     # the same, machine-readable
 driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--codec auto] [--default] [--report report.json]
+driftless mux TARGET DONOR1 DONOR2 --add D1:a0 --add D2:s1 --keep-subs none   # several donors, chosen tracks
+driftless batch SEASON_DIR DUB_DIR --dry-run                                   # pair S01E01... and mux each
 driftless verify OUT.mkv --target TARGET  # check any muxed file
 ```
 
@@ -48,6 +50,8 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
 
 - `ffmpeg` and `ffprobe` on `PATH` or next to the executable (`DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`
   override). They run as subprocesses; nothing links against ffmpeg.
+- Optional: `mkvmerge` (MKVToolNix) muxes Matroska targets when installed (PATH, next to the
+  executable, MKVToolNix's default Windows folder, or `DRIFTLESS_MKVMERGE`).
 - Rust 1.85+ to build: `cargo build --release` → `target/release/driftless` and `driftless-gui`.
   Windows executables from Linux: `scripts/windows-build.sh` (cargo-zigbuild, no mingw needed).
 
@@ -56,7 +60,9 @@ The GUI also runs on Linux; file dialogs are Windows-only there, paths are typed
 
 ## Status
 
-Phases 1-4 are done: core and CLI, TUI, cut and added scenes with gap filling, and the Windows GUI
-([docs/testing.md](docs/testing.md) has the results). The best ideas of the tools surveyed before
+Phases 1-5 are done: core and CLI, TUI, cut and added scenes with gap filling, the Windows GUI, and
+several donors with track selection, retimed subtitles, mkvmerge, picture-placed cut scenes and batch
+mode ([docs/testing.md](docs/testing.md) has the results). Releases: tags `v*` build Windows and
+Linux archives. The best ideas of the tools surveyed before
 starting (dubmux, remuxy, EternalDub, avsync) are merged in; they and the open ideas are listed in
 [docs/roadmap.md](docs/roadmap.md).

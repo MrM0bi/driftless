@@ -18,12 +18,19 @@ their median is within half the threshold.
 
 ### Requirement: Container layout is checked
 
-Verification SHALL check the audio track count (target + 1), that the video stream matches the
-target's (codec, size, frame rate), the language tag, and that the duration is within 2 s.
+Verification SHALL check the audio and subtitle track counts against the plan, that the video
+stream matches the target's (codec, size, frame rate), every added track's language tag, that the
+duration is within 2 s, and the interleaving: packets of added audio within 2 s of the video packets
+around them in the file (read in four short windows). Every added audio track SHALL be re-measured
+on its own; the output passes only if all pass.
 
 #### Scenario: Language normalisation
 - **WHEN** the plan says `de` and the container stores `ger`
 - **THEN** the language check passes
+
+#### Scenario: Interleaving
+- **WHEN** an added track's packets were written far from their video in the file
+- **THEN** the interleaving check fails and names the distance
 
 ### Requirement: Optional integrity proof
 

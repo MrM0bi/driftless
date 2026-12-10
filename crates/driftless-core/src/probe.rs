@@ -52,13 +52,44 @@ pub struct AudioStream {
 #[derive(Clone, Debug, Serialize)]
 pub struct SubtitleStream {
     pub index: usize,
+    /// Position among the subtitle streams (`0:s:N`).
     pub order: usize,
     pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+}
+
+impl SubtitleStream {
+    /// Text subtitles (can be converted and retimed as text).
+    pub fn is_text(&self) -> bool {
+        matches!(self.codec.as_str(), "subrip" | "srt" | "ass" | "ssa" | "mov_text" | "webvtt" | "text")
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "#{} {} [{}]{}{}",
+            self.order,
+            self.codec,
+            self.language.as_deref().unwrap_or("und"),
+            if self.forced { " forced" } else { "" },
+            self.title.as_deref().map(|t| format!(" \"{t}\"")).unwrap_or_default()
+        )
+    }
 }
 
 impl MediaInfo {
     pub fn fps(&self) -> Option<Rational> {
         self.video.as_ref().and_then(|v| v.fps)
+    }
+
+    pub fn is_matroska(&self) -> bool {
+        self.format.contains("matroska")
+    }
+
+    pub fn name(&self) -> String {
+        self.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 }
 
@@ -150,7 +181,15 @@ fn parse(path: &Path, v: &Value) -> Result<MediaInfo> {
             }
             Some("subtitle") => {
                 let order = info.subtitles.len();
-                info.subtitles.push(SubtitleStream { index, order, codec });
+                info.subtitles.push(SubtitleStream {
+                    index,
+                    order,
+                    codec,
+                    language: s(&tags, "language").and_then(|c| lang::normalize(&c)).map(|l| l.bib.to_string()),
+                    title: s(&tags, "title"),
+                    default: is_flag("default"),
+                    forced: is_flag("forced"),
+                });
             }
             _ => {}
         }

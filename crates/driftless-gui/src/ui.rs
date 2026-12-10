@@ -138,7 +138,9 @@ fn inputs(ui: &mut egui::Ui, app: &mut App) {
     let mut replan = false;
     let planned = app.plan.as_ref().and_then(|p| p.as_ref().ok());
     let default_out = planned.map(|p| p.output.display().to_string()).unwrap_or_else(|| "next to the target".into());
-    let default_lang = planned.and_then(|p| p.language.clone()).unwrap_or_else(|| "from the track or file name".into());
+    let default_lang = planned
+        .and_then(|p| p.donors.first()?.audio.first()?.language.clone())
+        .unwrap_or_else(|| "from the track or file name".into());
 
     ui.label(RichText::new("Output").strong());
     ui.horizontal(|ui| {
@@ -283,7 +285,8 @@ fn summary(ui: &mut egui::Ui, app: &App) {
                 ui.colored_label(WARN, format!("⚠ {w}"));
             }
             ui.add_space(4.0);
-            for l in report::plan_lines(p, d) {
+            let t = app.info(Slot::Target).expect("plan implies a probed target");
+            for l in report::plan_lines(p, t, std::slice::from_ref(d)) {
                 ui.label(RichText::new(l).monospace());
             }
         }

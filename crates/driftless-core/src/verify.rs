@@ -1,9 +1,10 @@
-//! Verify a muxed output: re-measure the new track against the target's reference track along the
-//! whole runtime, and check the container layout.
+//! Verify a muxed output: re-measure every added audio track against the target's reference track
+//! along the whole runtime, and check the container (tracks, tags, duration, interleaving).
 
 use crate::analyze::{AnalyzeOptions, Probe, ResidualStats, fine_probes, residual_stats};
 use crate::decode;
 use crate::features::detrend;
+use crate::plan::Plan;
 use crate::probe::{MediaInfo, probe};
 use crate::{Progress, Tools, lang};
 use anyhow::Result;
@@ -17,43 +18,108 @@ pub struct Check {
     pub detail: String,
 }
 
+/// Sync measurement of one added audio track.
 #[derive(Clone, Debug, Serialize)]
-pub struct Verification {
+pub struct TrackCheck {
+    /// e.g. `D1:a0 ger`.
+    pub label: String,
+    /// Audio index in the output.
+    pub output_track: usize,
+    /// Offset the track is expected to have (its donor's nudge).
+    pub expected_offset: f64,
     pub pass: bool,
-    pub threshold_ms: f64,
-    pub checks: Vec<Check>,
+    pub detail: String,
     pub stats: ResidualStats,
     /// Confident probes off by more than the threshold, worst first (at most 10).
     pub worst: Vec<Probe>,
     pub probes: Vec<Probe>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Verification {
+    pub pass: bool,
+    pub threshold_ms: f64,
+    pub checks: Vec<Check>,
+    pub tracks: Vec<TrackCheck>,
+}
+
 /// Minimum share of confident probes within the threshold.
 pub const MIN_WITHIN: f64 = 0.90;
+/// Largest time distance between an added-track packet and the video packets around it in the
+/// file. Players read sequentially; audio far from its video makes some TVs stall or seek.
+pub const MAX_INTERLEAVE: f64 = 2.0;
 
-#[allow(clippy::too_many_arguments)]
+/// An added audio track to measure.
+#[derive(Clone, Debug)]
+pub struct ExpectedAudio {
+    pub label: String,
+    pub output_track: usize,
+    /// Target audio track to measure against.
+    pub ref_track: usize,
+    pub language: Option<String>,
+    pub offset: f64,
+}
+
+/// What the output should contain.
+#[derive(Clone, Debug)]
+pub struct Expected {
+    pub audio_tracks: usize,
+    pub sub_tracks: usize,
+    pub new_audio: Vec<ExpectedAudio>,
+    /// Output subtitle index and language of every added subtitle track.
+    pub new_subs: Vec<(usize, Option<String>)>,
+}
+
+impl Expected {
+    pub fn from_plan(plan: &Plan) -> Self {
+        let mut new_audio = Vec::new();
+        let mut n = plan.target_audio.len();
+        for (i, dp) in plan.donors.iter().enumerate() {
+            for a in &dp.audio {
+                new_audio.push(ExpectedAudio {
+                    label: format!("D{}:a{} {}", i + 1, a.track, a.language.as_deref().unwrap_or("und")),
+                    output_track: n,
+                    ref_track: dp.target_ref_track,
+                    language: a.language.clone(),
+                    offset: dp.nudge,
+                });
+                n += 1;
+            }
+        }
+        let mut new_subs = Vec::new();
+        let mut m = plan.target_subs.len();
+        for dp in &plan.donors {
+            for s in &dp.subs {
+                new_subs.push((m, s.language.clone()));
+                m += 1;
+            }
+        }
+        Expected { audio_tracks: plan.audio_count(), sub_tracks: plan.sub_count(), new_audio, new_subs }
+    }
+}
+
 pub fn verify(
     tools: &Tools,
     output: &Path,
     target: &MediaInfo,
-    ref_track: usize,
-    new_track: usize,
-    language: Option<&str>,
-    expected_offset: f64,
+    exp: &Expected,
     threshold_ms: f64,
     cache: Option<&Path>,
     progress: &dyn Progress,
 ) -> Result<Verification> {
     progress.stage("verifying: container");
     let out = probe(tools, output)?;
-    if new_track >= out.audio.len() {
-        anyhow::bail!("{} has no audio track {new_track}", output.display());
-    }
     let mut checks = Vec::new();
     checks.push(Check {
-        name: "audio tracks".into(),
-        pass: out.audio.len() == target.audio.len() + 1,
-        detail: format!("{} in output, {} in target", out.audio.len(), target.audio.len()),
+        name: "tracks".into(),
+        pass: out.audio.len() == exp.audio_tracks && out.subtitles.len() == exp.sub_tracks,
+        detail: format!(
+            "{} audio, {} subtitles (expected {} and {})",
+            out.audio.len(),
+            out.subtitles.len(),
+            exp.audio_tracks,
+            exp.sub_tracks
+        ),
     });
     let same_video = match (&out.video, &target.video) {
         (Some(o), Some(t)) => o.codec == t.codec && o.width == t.width && o.height == t.height && o.fps == t.fps,
@@ -77,25 +143,60 @@ pub fn verify(
             })
             .unwrap_or_default(),
     });
-    let got_lang = out.audio.get(new_track).and_then(|a| a.language.clone());
-    let want_lang = language.and_then(lang::normalize).map(|l| l.bib.to_string());
-    checks.push(Check {
-        name: "language tag".into(),
-        pass: got_lang == want_lang,
-        detail: format!("{} (wanted {})", got_lang.as_deref().unwrap_or("und"), want_lang.as_deref().unwrap_or("und")),
-    });
+    let norm = |l: Option<&str>| l.and_then(lang::normalize).map(|l| l.bib.to_string());
+    let mut tags = Vec::new();
+    let mut tags_ok = true;
+    for e in &exp.new_audio {
+        let got = out.audio.get(e.output_track).and_then(|a| a.language.clone());
+        tags_ok &= got == norm(e.language.as_deref());
+        tags.push(format!("a{} {}", e.output_track, got.as_deref().unwrap_or("und")));
+    }
+    for (i, l) in &exp.new_subs {
+        let got = out.subtitles.get(*i).and_then(|s| s.language.clone());
+        tags_ok &= got == norm(l.as_deref());
+        tags.push(format!("s{i} {}", got.as_deref().unwrap_or("und")));
+    }
+    checks.push(Check { name: "language tags".into(), pass: tags_ok, detail: tags.join(", ") });
     let dur_ok = (out.duration - target.duration).abs() < 2.0;
     checks.push(Check {
         name: "duration".into(),
         pass: dur_ok,
         detail: format!("{:.2} s output vs {:.2} s target", out.duration, target.duration),
     });
+    if !exp.new_audio.is_empty() {
+        progress.stage("verifying: interleaving");
+        let idx: Vec<usize> =
+            exp.new_audio.iter().filter_map(|e| out.audio.get(e.output_track).map(|a| a.index)).collect();
+        checks.push(interleave(tools, &out, &idx)?);
+    }
 
+    let mut tracks = Vec::new();
+    for e in &exp.new_audio {
+        tracks.push(measure(tools, output, &out, target, e, threshold_ms, cache, progress)?);
+    }
+    let pass = checks.iter().all(|c| c.pass) && tracks.iter().all(|t| t.pass);
+    Ok(Verification { pass, threshold_ms, checks, tracks })
+}
+
+/// Re-measure one added track against the target reference along the whole runtime.
+#[allow(clippy::too_many_arguments)]
+fn measure(
+    tools: &Tools,
+    output: &Path,
+    out: &MediaInfo,
+    target: &MediaInfo,
+    e: &ExpectedAudio,
+    threshold_ms: f64,
+    cache: Option<&Path>,
+    progress: &dyn Progress,
+) -> Result<TrackCheck> {
+    if e.output_track >= out.audio.len() {
+        anyhow::bail!("{} has no audio track {}", output.display(), e.output_track);
+    }
     progress.stage("verifying: target reference audio");
-    let env_ref = decode::envelope(tools, &target.path, ref_track, target.duration, cache, progress)?;
-    progress.stage("verifying: new track");
-    let env_new = decode::envelope(tools, output, new_track, out.duration, None, progress)?;
-    progress.stage("verifying: sync");
+    let env_ref = decode::envelope(tools, &target.path, e.ref_track, target.duration, cache, progress)?;
+    progress.stage(&format!("verifying: {}", e.label));
+    let env_new = decode::envelope(tools, output, e.output_track, out.duration, None, progress)?;
     let opts = AnalyzeOptions {
         search_margin: 1.0,
         wide_margin: 0.0,
@@ -104,34 +205,93 @@ pub fn verify(
     };
     let ft = detrend(&env_ref.data, 250);
     let fn_ = detrend(&env_new.data, 250);
-    let mut probes = fine_probes(&ft, &fn_, 1.0, -expected_offset, &opts, progress);
+    let mut probes = fine_probes(&ft, &fn_, 1.0, -e.offset, &opts, progress);
     for p in probes.iter_mut() {
         p.segment_residual = p.residual;
         p.inlier = p.confident && p.residual.abs() <= opts.tolerance;
     }
     let stats = residual_stats(&probes, opts.tolerance, |p| p.residual);
     let enough = stats.confident >= 20.max(probes.len() / 4);
-    checks.push(Check {
-        name: "measurable".into(),
-        pass: enough,
-        detail: format!("{} of {} probes confident", stats.confident, stats.probes),
-    });
-    checks.push(Check {
-        name: "sync".into(),
-        pass: enough && stats.within_tolerance >= MIN_WITHIN && stats.median_abs_ms <= threshold_ms / 2.0,
-        detail: format!(
-            "{:.0}% within {threshold_ms:.0} ms, median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+    let synced = stats.within_tolerance >= MIN_WITHIN && stats.median_abs_ms <= threshold_ms / 2.0;
+    let detail = if enough {
+        format!(
+            "{:.0}% within {threshold_ms:.0} ms, median {:.1} ms, p95 {:.1} ms, max {:.1} ms ({} of {} probes)",
             stats.within_tolerance * 100.0,
             stats.median_abs_ms,
             stats.p95_abs_ms,
-            stats.max_abs_ms
-        ),
-    });
+            stats.max_abs_ms,
+            stats.confident,
+            stats.probes
+        )
+    } else {
+        format!("not measurable: {} of {} probes confident", stats.confident, stats.probes)
+    };
     let mut worst: Vec<Probe> =
         probes.iter().filter(|p| p.confident && p.residual.abs() * 1000.0 > threshold_ms).cloned().collect();
     worst.sort_by(|a, b| b.residual.abs().total_cmp(&a.residual.abs()));
     worst.truncate(10);
-    Ok(Verification { pass: checks.iter().all(|c| c.pass), threshold_ms, checks, stats, worst, probes })
+    Ok(TrackCheck {
+        label: e.label.clone(),
+        output_track: e.output_track,
+        expected_offset: e.offset,
+        pass: enough && synced,
+        detail,
+        stats,
+        worst,
+        probes,
+    })
+}
+
+/// Read packet positions in a few windows of the output and find the largest time distance
+/// between a packet of the `streams` (global indices) and the video packet before it in the file.
+pub fn interleave(tools: &Tools, out: &MediaInfo, streams: &[usize]) -> Result<Check> {
+    let Some(video) = out.video.as_ref().map(|v| v.index) else {
+        return Ok(Check { name: "interleaving".into(), pass: true, detail: "no video".into() });
+    };
+    let windows: Vec<String> = [0.1, 0.35, 0.6, 0.85].iter().map(|f| format!("{:.1}%+8", out.duration * f)).collect();
+    let mut cmd = tools.ffprobe();
+    cmd.args(["-v", "error", "-read_intervals", &windows.join(",")])
+        .args(["-show_entries", "packet=stream_index,pts_time,dts_time,pos", "-of", "csv=p=0"])
+        .arg(&out.path);
+    let text = String::from_utf8_lossy(&crate::tools::run_capture(&mut cmd)?).into_owned();
+    let (worst, n) = interleave_lag(&text, video, streams);
+    let pass = n > 0 && worst <= MAX_INTERLEAVE;
+    Ok(Check {
+        name: "interleaving".into(),
+        pass,
+        detail: if n == 0 {
+            "no packets of the new tracks found".into()
+        } else {
+            format!("new tracks within {worst:.2} s of the video around them ({n} packets checked)")
+        },
+    })
+}
+
+/// `(max lag, packets checked)` from ffprobe CSV lines `stream_index,pts_time,dts_time,pos`.
+fn interleave_lag(csv: &str, video: usize, streams: &[usize]) -> (f64, usize) {
+    let mut pk: Vec<(u64, usize, f64)> = csv
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let idx: usize = f.first()?.trim().parse().ok()?;
+            let t: f64 = f.get(2).and_then(|x| x.trim().parse().ok()).or_else(|| f.get(1)?.trim().parse().ok())?;
+            let pos: u64 = f.get(3)?.trim().parse().ok()?;
+            Some((pos, idx, t))
+        })
+        .collect();
+    pk.sort_by_key(|p| p.0);
+    let (mut last_video, mut worst, mut n) = (None::<f64>, 0f64, 0usize);
+    for (_, idx, t) in pk {
+        if idx == video {
+            last_video = Some(t);
+        } else if streams.contains(&idx) {
+            if let Some(v) = last_video {
+                worst = worst.max((t - v).abs());
+                n += 1;
+            }
+        }
+    }
+    (worst, n)
 }
 
 /// Packet hashes per stream (`ffmpeg -f streamhash`), with the given stream selection.
@@ -142,34 +302,64 @@ fn stream_hashes(tools: &Tools, path: &Path, map: &[String]) -> Result<Vec<Strin
     Ok(String::from_utf8_lossy(&out).lines().map(|l| l.split_once(',').map_or(l, |x| x.1).to_string()).collect())
 }
 
-/// Prove that every copied stream is bit-identical: packet hashes of the target's streams (with
-/// the mux's stream selection) against the output's streams minus the new track. Streams the mux
-/// converts (`mov_text`, disc PCM) are skipped. Reads both files completely.
-pub fn integrity(tools: &Tools, target: &MediaInfo, output: &Path, progress: &dyn Progress) -> Result<Check> {
-    progress.stage("integrity: hashing target streams");
-    let mut tmap = crate::mux::target_map_args(target);
-    tmap.truncate(tmap.iter().position(|a| a == "-c").unwrap_or(tmap.len()));
-    tmap.extend(["-c".into(), "copy".into()]);
-    let a = stream_hashes(tools, &target.path, &tmap)?;
-    progress.stage("integrity: hashing output streams");
-    let omap: Vec<String> = ["-map", "0", "-map", &format!("-0:a:{}", target.audio.len()), "-c", "copy"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let b = stream_hashes(tools, output, &omap)?;
-    let converted = |h: &str| {
-        h.starts_with("s,") && target.subtitles.iter().any(|s| s.codec == "mov_text")
-            || h.starts_with("a,") && target.audio.iter().any(|t| ["pcm_dvd", "pcm_bluray"].contains(&t.codec.as_str()))
+/// Prove that every copied stream is bit-identical: packet hashes of the kept target streams
+/// against the output's streams without the added tracks. Streams the mux converts (`mov_text`,
+/// disc PCM) are skipped. Reads both files completely.
+pub fn integrity(
+    tools: &Tools,
+    plan: &Plan,
+    target: &MediaInfo,
+    output: &Path,
+    progress: &dyn Progress,
+) -> Result<Check> {
+    let map = |audio: &mut dyn Iterator<Item = usize>, subs: &mut dyn Iterator<Item = usize>| -> Vec<String> {
+        let mut m: Vec<String> = vec!["-map".into(), "0:V?".into()];
+        m.extend(audio.flat_map(|a| ["-map".to_string(), format!("0:a:{a}")]));
+        m.extend(subs.flat_map(|s| ["-map".to_string(), format!("0:s:{s}")]));
+        m.extend(["-c".into(), "copy".into()]);
+        m
     };
-    let compared: Vec<(&String, &String)> = a.iter().zip(&b).filter(|(x, _)| !converted(x)).collect();
-    let same = a.len() == b.len() && compared.iter().all(|(x, y)| x == y);
+    progress.stage("integrity: hashing target streams");
+    let a = stream_hashes(
+        tools,
+        &target.path,
+        &map(&mut plan.target_audio.iter().copied(), &mut plan.target_subs.iter().copied()),
+    )?;
+    progress.stage("integrity: hashing output streams");
+    let b = stream_hashes(tools, output, &map(&mut (0..plan.target_audio.len()), &mut (0..plan.target_subs.len())))?;
+    let video = usize::from(target.video.is_some());
+    let converted = |i: usize| {
+        let ai = i.checked_sub(video);
+        let si = ai.and_then(|x| x.checked_sub(plan.target_audio.len()));
+        match (ai, si) {
+            (Some(x), None) => ["pcm_dvd", "pcm_bluray"].contains(&target.audio[plan.target_audio[x]].codec.as_str()),
+            (_, Some(y)) => target.subtitles[plan.target_subs[y]].codec == "mov_text",
+            _ => false,
+        }
+    };
+    let compared = a.iter().zip(&b).enumerate().filter(|(i, _)| !converted(*i)).count();
+    let same = a.len() == b.len() && a.iter().zip(&b).enumerate().all(|(i, (x, y))| converted(i) || x == y);
     Ok(Check {
         name: "integrity".into(),
         pass: same,
         detail: if same {
-            format!("{} copied streams bit-identical", compared.len())
+            format!("{compared} copied streams bit-identical")
         } else {
             format!("stream hashes differ ({} target vs {} output streams)", a.len(), b.len())
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_interleave_lag_by_file_position() {
+        // stream 0 video, 1 old audio, 2 new audio; new audio at pos 300 sits after video at 4.0 s.
+        let csv = "0,4.000,4.000,100\n1,4.010,4.010,200\n2,5.500,5.500,300\n0,4.040,4.040,400\n2,4.100,4.100,500\n";
+        let (lag, n) = interleave_lag(csv, 0, &[2]);
+        assert_eq!(n, 2);
+        assert!((lag - 1.5).abs() < 1e-9);
+    }
 }

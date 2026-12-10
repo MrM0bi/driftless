@@ -77,6 +77,23 @@ its last sample.
 - **WHEN** the audio cannot place a 20 s cut closer than ±14 s
 - **THEN** the gap spans the uncertain range and the warning names the spot
 
+### Requirement: Cut scenes are placed by the picture
+
+When target and donor have video, a cut gap placed with more than 0.05 s uncertainty SHALL be
+searched again by matching normalised, letterbox-cropped thumbnails: the target before the gap
+against the donor under the earlier offset, after it under the later one. When both sides match
+(mean distance < 0.3) and the minimum is distinct, the gap SHALL be placed there to the frame;
+otherwise the audio placement stays. Small edit steps SHALL NOT be snapped to the picture (J-cuts).
+
+#### Scenario: Scene removed from the donor's video
+- **WHEN** 20 s are removed from donor picture and sound inside a dialogue scene
+- **THEN** the gap is placed within one frame of the true position
+
+#### Scenario: Audio-only difference
+- **WHEN** a release moves only the credits audio (Southpaw, +6.8 s) and the picture keeps matching
+  the earlier offset
+- **THEN** the picture check reports no cut and the audio placement stays
+
 ### Requirement: Steps are cut in quiet spots
 
 The system SHALL move each step boundary (not gaps) to the quietest 300 ms of the dub track
