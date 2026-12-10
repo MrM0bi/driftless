@@ -85,7 +85,7 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
 
 fn header(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal_centered(|ui| {
-        ui.label(RichText::new("driftless").strong().size(15.0));
+        brand(ui);
         ui.add_space(16.0);
         mode_switch(ui, app);
         ui.add_space(16.0);
@@ -171,6 +171,16 @@ fn log_toggle(ui: &mut egui::Ui, app: &mut App) {
 
 /// Single film (the three steps) or batch (folders run as a queue): a compact segmented control,
 /// the chosen side raised; locked while a job runs.
+/// The app icon and the name, as one mark.
+fn brand(ui: &mut egui::Ui) {
+    let font = FontId::new(18.0, egui::FontFamily::Name(theme::WORDMARK.into()));
+    let word = ui.painter().layout_no_wrap("driftless".into(), font, theme::TEXT);
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0 + 8.0 + word.size().x, 34.0), Sense::hover());
+    let p = ui.painter();
+    icon::brand(p, pos2(rect.left() + 11.0, rect.center().y), 22.0);
+    p.galley(pos2(rect.left() + 30.0, rect.center().y - word.size().y / 2.0), word, theme::TEXT);
+}
+
 fn mode_switch(ui: &mut egui::Ui, app: &mut App) {
     let busy = app.busy();
     let items = [

@@ -47,7 +47,17 @@ pub fn donor(i: usize) -> Color32 {
 pub const RADIUS: u8 = 6;
 pub const CARD_RADIUS: u8 = 8;
 
+/// Font family of the wordmark (Schibsted Grotesk Bold, OFL); nothing else uses it.
+pub const WORDMARK: &str = "wordmark";
+
 pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        WORDMARK.into(),
+        egui::FontData::from_static(include_bytes!("../../../assets/fonts/SchibstedGrotesk-Bold.ttf")).into(),
+    );
+    fonts.families.insert(egui::FontFamily::Name(WORDMARK.into()), vec![WORDMARK.into()]);
+    ctx.set_fonts(fonts);
     let mut v = Visuals::dark();
     v.panel_fill = PANEL;
     v.window_fill = RAISED;
@@ -201,6 +211,30 @@ pub mod icon {
             p.line_segment([pos2(r.left(), c.y), pos2(r.right(), c.y)], Stroke::new(1.4_f32, color));
             p.rect_filled(Rect::from_min_max(pos2(r.left(), c.y), r.max), 1.0, color.gamma_multiply(0.45));
         }
+    }
+
+    /// The app icon at small sizes (`assets/icon/driftless-small.svg`): two tyre-track arcs in the
+    /// first two donor hues, without the tile, filling a square of side `size` centred on `c`.
+    pub fn brand(p: &Painter, c: Pos2, size: f32) {
+        // SVG units: the arcs span about (26..86, 28..87) of the 100 unit tile; centre them.
+        let k = size / 62.0;
+        let at = |x: f32, y: f32| pos2(c.x + (x - 56.0) * k, c.y + (y - 57.5) * k);
+        let arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32, color: Color32| {
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = (a0 + (a1 - a0) * i as f32 / 24.0).to_radians();
+                    at(cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(11.0 * k, color)));
+            for end in [a0, a1] {
+                let a = end.to_radians();
+                p.circle_filled(at(cx + r * a.cos(), cy + r * a.sin()), 5.5 * k, color);
+            }
+        };
+        // Both arcs share the centre (88, 90), as in the SVG; angles run clockwise from +x.
+        arc(88.0, 90.0, 58.0, 192.1, 257.9, donor(0));
+        arc(88.0, 90.0, 38.0, 192.0, 258.0, donor(1));
     }
 
     pub fn check(p: &Painter, c: Pos2, size: f32, color: Color32) {
