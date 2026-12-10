@@ -31,8 +31,10 @@ Details: [docs/algorithm.md](docs/algorithm.md).
 
 ## Usage
 
-**Windows GUI:** start `driftless-gui.exe` (optionally `driftless-gui TARGET DONOR`), choose or drop
-the target and the donor, *Analyze*, check the plot and plan, *Mux + verify*.
+**Windows GUI:** start `driftless-gui.exe` (or `driftless-gui TARGET DONOR...`). Three steps: drop
+the target and one or more donors and tick the tracks you want; *Analyze* and check the listed spots
+in the built-in player (target picture with the dub, the original audio, or both alternating); pick
+the output's default track and *Mux + verify*.
 
 ```
 driftless                                 # terminal UI: pick files, live offset plot, confirm, mux
@@ -52,7 +54,8 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
   override). They run as subprocesses; nothing links against ffmpeg.
 - Optional: `mkvmerge` (MKVToolNix) muxes Matroska targets when installed (PATH, next to the
   executable, MKVToolNix's default Windows folder, or `DRIFTLESS_MKVMERGE`).
-- Rust 1.85+ to build: `cargo build --release` → `target/release/driftless` and `driftless-gui`.
+- Rust 1.85+ to build: `cargo build --release` → `target/release/driftless` and `driftless-gui`
+  (on Linux the GUI's audio output needs `libasound2-dev`).
   Windows executables from Linux: `scripts/windows-build.sh` (cargo-zigbuild, no mingw needed).
 
 Linux and Windows are both supported targets (CI tests on Linux and type-checks the Windows target).
@@ -60,9 +63,9 @@ The GUI also runs on Linux; file dialogs are Windows-only there, paths are typed
 
 ## Status
 
-Phases 1-5 are done: core and CLI, TUI, cut and added scenes with gap filling, the Windows GUI, and
+Phases 1-6 are done: core and CLI, TUI, cut and added scenes with gap filling, the Windows GUI, and
 several donors with track selection, retimed subtitles, mkvmerge, picture-placed cut scenes and batch
-mode ([docs/testing.md](docs/testing.md) has the results). Releases: tags `v*` build Windows and
+mode, and the redesigned GUI with a built-in player ([docs/testing.md](docs/testing.md) has the results). Releases: tags `v*` build Windows and
 Linux archives. The best ideas of the tools surveyed before
 starting (dubmux, remuxy, EternalDub, avsync) are merged in; they and the open ideas are listed in
 [docs/roadmap.md](docs/roadmap.md).

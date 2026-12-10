@@ -125,8 +125,9 @@ mux:       ffmpeg -copyts (or mkvmerge): target video, kept audio, added audio, 
 - The router places samples on the target timeline and stops at the target's duration. It also
   renders any window of the timeline from a seeked source (`mux::Window`), which previews use.
 - Gaps are filled with the target's reference track (a third ffmpeg decodes it onto the dub's
-  layout and rate), level-matched by the median dub/original level difference measured on the
-  envelopes where both play, with 10 ms crossfades. `--no-fill` leaves them silent.
+  layout and rate), level-matched per gap: the median dub/original level difference of the probes
+  within 2 minutes of the gap (the film-wide median when fewer than three are confident), with 40 ms
+  fades in and out. `--no-fill` leaves them silent.
 - Subtitles use the donor's map inverted to donor time: runs `(donor start, offset)` with
   `target = donor / speed + offset`, written as one nested `setts` expression
   (`if(gte(TS*TB,d),TS/s+o/TB,...)`, commas escaped as `\,`). Text and image subtitles alike;

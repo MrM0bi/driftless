@@ -1,348 +1,687 @@
-//! Layout: inputs and options on the left, plot and plan/result in the middle, progress and log at
-//! the bottom.
+//! Layout: header with the steps, the step panel on the left, player and timeline on the right,
+//! an optional log at the bottom.
 
-use crate::app::{App, CODECS, ChartMode, LogKind, Slot};
-use driftless_core::report;
-use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use crate::app::{App, LogKind, Phase, Step};
+use crate::player::CompareMode;
+use crate::theme::{self, icon};
+use driftless_core::Codec;
+use driftless_core::report::hms;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Sense, Stroke, pos2, vec2};
 
-const GOOD: Color32 = Color32::from_rgb(80, 200, 120);
-const WARN: Color32 = Color32::from_rgb(230, 180, 60);
-const BAD: Color32 = Color32::from_rgb(235, 90, 80);
+pub fn codec_word(c: Codec) -> &'static str {
+    match c {
+        Codec::Copy => "copy",
+        Codec::Flac => "FLAC",
+        Codec::Aac => "AAC",
+        Codec::Ac3 => "AC3",
+        Codec::Eac3 => "E-AC3",
+        Codec::Opus => "Opus",
+    }
+}
 
 pub fn draw(ctx: &egui::Context, app: &mut App) {
-    egui::TopBottomPanel::bottom("log").resizable(true).default_height(190.0).min_height(90.0).show(ctx, |ui| {
-        progress(ui, app);
-        log(ui, app);
-    });
-    egui::SidePanel::left("inputs").resizable(true).default_width(430.0).min_width(360.0).show(ctx, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| inputs(ui, app));
-    });
-    egui::CentralPanel::default().show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut app.chart, ChartMode::Residual, "Offset steps (ms)")
-                .on_hover_text("Each probe's offset minus the single-offset fit: edit steps show as levels.");
-            ui.selectable_value(&mut app.chart, ChartMode::Offset, "Raw offset (s)")
-                .on_hover_text("Target time minus donor time: a slope means a speed difference.");
+    egui::TopBottomPanel::top("header")
+        .exact_height(56.0)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BAR)
+                .inner_margin(egui::Margin::symmetric(16, 0))
+                .stroke(Stroke::new(1.0_f32, theme::LINE)),
+        )
+        .show(ctx, |ui| header(ui, app));
+    if app.show_log {
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(170.0)
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(10).stroke(Stroke::new(1.0_f32, theme::LINE)))
+            .show(ctx, |ui| log(ui, app));
+    }
+    let screen = ctx.screen_rect();
+    // New ids: sizes remembered from older layouts must not override the new defaults.
+    egui::SidePanel::left("steps-v2")
+        .default_width((screen.width() * 0.22).clamp(420.0, 560.0))
+        .width_range(340.0..=760.0)
+        .resizable(true)
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(18).stroke(Stroke::new(1.0_f32, theme::LINE)))
+        .show(ctx, |ui| {
+            // The panel keeps the width the user gave it; content wraps instead of widening it.
+            let w = ui.available_width();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(w);
+                crate::steps::show(ui, app)
+            });
         });
-        let h = (ui.available_height() * 0.58).max(200.0);
-        ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| crate::chart::show(ui, app));
-        ui.separator();
-        egui::ScrollArea::vertical().id_salt("summary").show(ui, |ui| summary(ui, app));
-    });
+    let timeline_h = crate::timeline::height(app.active_donors().len());
+    egui::TopBottomPanel::bottom("timeline-v2")
+        .default_height(timeline_h.max(screen.height() * 0.3))
+        // The timeline has priority: it may take all but a strip of player (header, controls, a
+        // small picture); the player gives way first when the window shrinks.
+        .height_range(timeline_h.min(220.0)..=(screen.height() - 200.0).max(timeline_h))
+        .resizable(true)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BAR)
+                .inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 })
+                .stroke(Stroke::new(1.0_f32, theme::LINE)),
+        )
+        .show(ctx, |ui| crate::timeline::show(ui, app));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(Color32::from_rgb(13, 15, 18)).inner_margin(14))
+        .show(ctx, |ui| player(ui, app));
     if app.confirm_overwrite {
         confirm(ctx, app);
     }
 }
 
-fn hint(ui: &mut egui::Ui, s: &str) {
-    ui.label(RichText::new(s).weak().small());
-}
-
-/// One file row: label, path field, browse button, probe summary. Returns the row's rect (drop target).
-fn file_row(ui: &mut egui::Ui, app: &mut App, slot: Slot) -> egui::Rect {
-    let (title, help) = match slot {
-        Slot::Target => ("Target", "the release whose video you keep"),
-        Slot::Donor => ("Donor", "a release or audio file with the dub"),
-    };
-    let busy = app.busy();
-    ui.group(|ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong());
-            hint(ui, help);
-        });
-        let mut commit = false;
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut picked: Option<PathBuf> = None;
-        ui.horizontal(|ui| {
-            #[cfg(windows)]
-            {
-                let r = ui.add_enabled(!busy, egui::Button::new("Browse…"));
-                if r.clicked() {
-                    picked = browse(app.settings.last_dir.as_deref());
-                }
+fn header(ui: &mut egui::Ui, app: &mut App) {
+    ui.horizontal_centered(|ui| {
+        ui.label(RichText::new("driftless").strong().size(15.0));
+        ui.add_space(22.0);
+        let reach = [true, app.analyzed() && app.plan.is_some(), app.plan_ok().is_some()];
+        for (k, (step, name)) in
+            [(Step::Sources, "Sources"), (Step::Analysis, "Analysis"), (Step::Output, "Output and verify")]
+                .into_iter()
+                .enumerate()
+        {
+            if k > 0 {
+                let (r, _) = ui.allocate_exact_size(vec2(28.0, 2.0), Sense::hover());
+                ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, theme::LINE));
             }
-            let text = match slot {
-                Slot::Target => &mut app.target,
-                Slot::Donor => &mut app.donor,
-            };
-            let r = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(text).hint_text("path, or drop a file here").desired_width(f32::INFINITY),
-            );
-            commit = r.lost_focus();
-        });
-        if let Some(p) = picked {
-            app.set_path(slot, p);
-        } else if commit {
-            let changed = app.info(slot).is_none_or(|m| {
-                m.path.as_path()
-                    != std::path::Path::new(match slot {
-                        Slot::Target => app.target.trim(),
-                        Slot::Donor => app.donor.trim(),
-                    })
-            });
-            if changed {
-                app.probe(slot);
-            }
-        }
-        let info = match slot {
-            Slot::Target => &app.target_info,
-            Slot::Donor => &app.donor_info,
-        };
-        match info {
-            Some(Ok(m)) => {
-                ui.label(RichText::new(report::media_line(m)).small());
-            }
-            Some(Err(e)) => {
-                ui.colored_label(BAD, e);
-            }
-            None => {
-                let empty = match slot {
-                    Slot::Target => app.target.trim().is_empty(),
-                    Slot::Donor => app.donor.trim().is_empty(),
-                };
-                if !empty {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        hint(ui, "reading streams…");
-                    });
-                }
+            let current = app.step == step;
+            let done = app.step > step;
+            let enabled = reach[k] && !app.busy();
+            let text = RichText::new(name).color(if current { theme::TEXT } else { theme::MUTED });
+            let resp = ui
+                .add_enabled_ui(enabled || current, |ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(32.0 + text.text().len() as f32 * 7.6, 34.0), Sense::click());
+                    let p = ui.painter();
+                    if current {
+                        p.rect_filled(rect, theme::RADIUS, theme::RAISED);
+                    } else if resp.hovered() && enabled {
+                        p.rect_filled(rect, theme::RADIUS, Color32::from_rgb(28, 31, 37));
+                    }
+                    let c = pos2(rect.left() + 18.0, rect.center().y);
+                    if done {
+                        p.circle_filled(c, 11.0, Color32::from_rgb(29, 42, 34));
+                        icon::check(p, c, 14.0, Color32::from_rgb(143, 220, 171));
+                    } else if current {
+                        p.circle_filled(c, 11.0, theme::ACCENT);
+                        p.text(
+                            c,
+                            Align2::CENTER_CENTER,
+                            (k + 1).to_string(),
+                            FontId::proportional(12.0),
+                            theme::ON_ACCENT,
+                        );
+                    } else {
+                        p.circle_stroke(c, 10.5, Stroke::new(1.0_f32, theme::LINE));
+                        p.text(c, Align2::CENTER_CENTER, (k + 1).to_string(), FontId::proportional(12.0), theme::MUTED);
+                    }
+                    p.text(
+                        pos2(rect.left() + 36.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        text.text(),
+                        FontId::proportional(13.5),
+                        if current { theme::TEXT } else { theme::MUTED },
+                    );
+                    resp
+                })
+                .inner;
+            if resp.clicked() && enabled {
+                app.step = step;
             }
         }
-    })
-    .response
-    .rect
+        ui.add_space(24.0);
+        status(ui, app);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let log_label = if app.show_log { "Hide log" } else { "Log" };
+            if ui.add(egui::Button::new(log_label).frame(false)).clicked() {
+                app.show_log = !app.show_log;
+            }
+        });
+    });
 }
 
-#[cfg(windows)]
-fn browse(dir: Option<&std::path::Path>) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new()
-        .add_filter("Media", driftless_core::probe::MEDIA_EXTENSIONS)
-        .add_filter("All files", &["*"]);
-    if let Some(dir) = dir {
-        d = d.set_directory(dir);
+fn mmss(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
     }
-    d.pick_file()
 }
 
-fn inputs(ui: &mut egui::Ui, app: &mut App) {
-    ui.add_space(4.0);
-    let t = file_row(ui, app, Slot::Target);
-    let d = file_row(ui, app, Slot::Donor);
-    app.drop_rects = [Some(t), Some(d)];
-    ui.add_space(6.0);
-
-    let busy = app.busy();
-    let mut replan = false;
-    let planned = app.plan.as_ref().and_then(|p| p.as_ref().ok());
-    let default_out = planned.map(|p| p.output.display().to_string()).unwrap_or_else(|| "next to the target".into());
-    let default_lang = planned
-        .and_then(|p| p.donors.first()?.audio.first()?.language.clone())
-        .unwrap_or_else(|| "from the track or file name".into());
-
-    ui.label(RichText::new("Output").strong());
-    ui.horizontal(|ui| {
-        #[cfg(windows)]
-        if ui.add_enabled(!busy, egui::Button::new("Save as…")).clicked() {
-            let planned = app.plan.as_ref().and_then(|p| p.as_ref().ok()).map(|p| p.output.clone());
-            let mut dlg = rfd::FileDialog::new().add_filter("Matroska", &["mkv"]);
-            if let Some(p) = &planned {
-                if let Some(dir) = p.parent() {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(n) = p.file_name() {
-                    dlg = dlg.set_file_name(n.to_string_lossy());
-                }
-            }
-            if let Some(p) = dlg.save_file() {
-                app.output = p.display().to_string();
-                replan = true;
-            }
-        }
-        let r = ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(&mut app.output).hint_text(&default_out).desired_width(f32::INFINITY),
+/// Header status: progress with stage, percent and elapsed time while working; otherwise a short
+/// summary of where things stand.
+fn status(ui: &mut egui::Ui, app: &App) {
+    if app.busy() {
+        let what = if app.phase == Phase::Analyzing { "Analyzing" } else { "Muxing and verifying" };
+        let elapsed = app.job_start.map(|t| mmss(t.elapsed())).unwrap_or_default();
+        ui.label(RichText::new(what).color(theme::TEXT));
+        ui.add(
+            egui::ProgressBar::new(app.fraction.clamp(0.0, 1.0) as f32)
+                .desired_width(220.0)
+                .desired_height(8.0)
+                .fill(theme::ACCENT),
         );
-        replan |= r.lost_focus();
-    });
-    ui.add_space(6.0);
-
-    egui::Grid::new("options").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Dub track").on_hover_text("Donor audio track to add. Changing it needs a new analysis.");
-        let tracks: Vec<(usize, String)> = app
-            .info(Slot::Donor)
-            .map(|m| m.audio.iter().map(|a| (a.order, a.describe())).collect())
-            .unwrap_or_default();
-        let current = match app.dub_track {
-            None => "auto (a language the target lacks)".to_string(),
-            Some(i) => tracks.iter().find(|t| t.0 == i).map(|t| t.1.clone()).unwrap_or_else(|| format!("#{i}")),
-        };
-        let before = app.dub_track;
-        ui.add_enabled_ui(!busy && !tracks.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt("dub").width(260.0).selected_text(current).show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.dub_track, None, "auto");
-                for (i, d) in &tracks {
-                    ui.selectable_value(&mut app.dub_track, Some(*i), d);
-                }
-            });
-        });
-        if app.dub_track != before && app.analysis.is_some() {
-            app.invalidate();
-            app.log(LogKind::Warn, "Dub track changed: analyze again.".into());
-        }
-        ui.end_row();
-
-        ui.label("Language").on_hover_text("ISO code or name for the new track, e.g. ger or German.");
-        replan |= ui
-            .add_enabled(!busy, egui::TextEdit::singleline(&mut app.lang).hint_text(&default_lang).desired_width(200.0))
-            .lost_focus();
-        ui.end_row();
-
-        ui.label("Codec").on_hover_text(
-            "auto: copy the original packets when nothing is stretched, spliced or filled, else FLAC (lossless).",
-        );
-        let before = app.settings.codec;
-        ui.add_enabled_ui(!busy, |ui| {
-            egui::ComboBox::from_id_salt("codec").selected_text(app.codec_name()).show_ui(ui, |ui| {
-                for (i, c) in CODECS.iter().enumerate() {
-                    ui.selectable_value(&mut app.settings.codec, i, *c);
-                }
-            });
-        });
-        replan |= app.settings.codec != before;
-        ui.end_row();
-
-        ui.label("Nudge").on_hover_text("Shift the dub by hand; positive = later. Normally 0.");
-        replan |= ui
-            .add_enabled(
-                !busy,
-                egui::DragValue::new(&mut app.nudge_ms).speed(1.0).range(-10_000.0..=10_000.0).suffix(" ms"),
-            )
-            .changed();
-        ui.end_row();
-
-        ui.label("Verify threshold").on_hover_text("Verification passes if 90 % of probes are within this.");
-        ui.add_enabled(
-            !busy,
-            egui::DragValue::new(&mut app.settings.threshold_ms).speed(1.0).range(5.0..=500.0).suffix(" ms"),
-        );
-        ui.end_row();
-    });
-    ui.add_space(4.0);
-    ui.add_enabled_ui(!busy, |ui| {
-        replan |= ui
-            .checkbox(&mut app.settings.fill, "Fill gaps with the original audio")
-            .on_hover_text("Where the donor has no audio (cut scenes, before the start, after the end). Off: silence.")
-            .changed();
-        replan |= ui.checkbox(&mut app.settings.default, "Make the new track the default").changed();
-        replan |= ui
-            .checkbox(&mut app.linear, "One offset only (ignore edit steps)")
-            .on_hover_text("For diagnosis; the segmented plan is normally better.")
-            .changed();
-    });
-    if replan {
-        app.replan();
-    }
-
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let big = |s: &str| egui::Button::new(RichText::new(s).size(16.0)).min_size(egui::vec2(120.0, 34.0));
-        if ui.add_enabled(app.can_analyze(), big("Analyze")).clicked() {
-            app.start_analysis();
-        }
-        if ui.add_enabled(app.can_mux(), big("Mux + verify")).clicked() {
-            app.ask_mux();
-        }
-        if app.busy() && ui.add(big("Cancel")).clicked() {
-            app.cancel();
-        }
-    });
-}
-
-fn summary(ui: &mut egui::Ui, app: &App) {
-    if let Some(r) = &app.result {
-        let (s, c) = if r.pass { ("PASS", GOOD) } else { ("FAIL", BAD) };
-        ui.label(RichText::new(format!(" {s} ")).size(20.0).strong().color(Color32::BLACK).background_color(c));
-        if let Some(p) = &r.file {
-            ui.label(format!("file: {}", p.display()));
-        }
-        for l in report::verification_lines(&r.verification) {
-            let line = RichText::new(l.clone()).monospace();
-            ui.label(if l.contains("FAIL") { line.color(BAD) } else { line });
-        }
+        ui.label(RichText::new(format!("{:.0} %", app.fraction * 100.0)).monospace().color(theme::TEXT_2));
+        ui.label(RichText::new(&app.stage).color(theme::MUTED));
+        ui.label(RichText::new(elapsed).monospace().color(theme::FAINT));
         return;
     }
-    match (&app.plan, &app.analysis, app.info(Slot::Donor)) {
-        (Some(Ok(p)), Some(a), Some(d)) => {
-            ui.label(RichText::new(format!("speed {}", a.speed.describe())).strong());
-            ui.label(RichText::new(report::stats_line("1 offset", &a.linear_stats)).monospace());
-            if a.segments.len() > 1 {
-                ui.label(RichText::new(report::stats_line("segments", &a.stats)).monospace());
-            }
-            for w in &a.warnings {
-                ui.colored_label(WARN, format!("⚠ {w}"));
-            }
-            ui.add_space(4.0);
-            let t = app.info(Slot::Target).expect("plan implies a probed target");
-            for l in report::plan_lines(p, t, std::slice::from_ref(d)) {
-                ui.label(RichText::new(l).monospace());
+    let mut parts: Vec<(String, Color32)> = Vec::new();
+    if let Some(r) = &app.result {
+        let medians: Vec<String> =
+            r.verification.tracks.iter().map(|t| format!("{:.1} ms", t.stats.median_abs_ms)).collect();
+        let (word, c) = if r.pass { ("PASS", theme::GOOD) } else { ("FAIL", theme::BAD) };
+        parts.push((word.to_string(), c));
+        if !medians.is_empty() {
+            parts.push((format!("median {}", medians.join(" / ")), theme::TEXT_2));
+        }
+    } else if app.analyzed() {
+        for &i in &app.active_donors() {
+            if let Some(a) = &app.donors[i].analysis {
+                let segs =
+                    if a.segments.len() > 1 { format!("{} segments", a.segments.len()) } else { "one offset".into() };
+                parts.push((
+                    format!(
+                        "D{}: speed {}, {segs}",
+                        i + 1,
+                        a.speed.exact.map(|r| r.to_string()).unwrap_or(format!("{:.5}", a.speed.factor))
+                    ),
+                    theme::TEXT_2,
+                ));
             }
         }
-        (Some(Err(e)), _, _) => {
-            ui.colored_label(BAD, format!("plan: {e}"));
+        let warn = app.checks().iter().filter(|c| c.warn).count();
+        if warn > 0 {
+            parts.push((format!("{warn} spot{} to check", if warn == 1 { "" } else { "s" }), theme::WARN_TEXT));
         }
-        _ => {
-            ui.label(RichText::new("How it works").strong());
-            for l in [
-                "1. Target: the release whose video you keep.",
-                "2. Donor: a release (or audio file) with the dub. Drop files onto the window.",
-                "3. Analyze measures speed, offset and edit steps (cut or added scenes).",
-                "4. Check the plan and options, then Mux + verify.",
-                "5. The new track is re-measured against the target; the file is kept only if it passes.",
-            ] {
-                ui.label(l);
-            }
+    } else if let Some(t) = &app.target {
+        let n = app.donors.len();
+        parts.push((
+            if n == 0 { t.name() } else { format!("{} + {n} donor{}", t.name(), if n == 1 { "" } else { "s" }) },
+            theme::MUTED,
+        ));
+    }
+    if let Some((what, d)) = &app.last_job {
+        parts.push((format!("{what} took {}", mmss(*d)), theme::FAINT));
+    }
+    for (k, (text, c)) in parts.into_iter().enumerate() {
+        if k > 0 {
+            ui.label(RichText::new("·").color(theme::FAINT));
         }
+        ui.label(RichText::new(text).color(c));
     }
 }
 
-fn progress(ui: &mut egui::Ui, app: &App) {
-    ui.add_space(4.0);
-    let text = if app.stage.is_empty() { "idle".to_string() } else { app.stage.clone() };
-    let bar = egui::ProgressBar::new(app.fraction.clamp(0.0, 1.0) as f32).text(text);
-    ui.add(if app.busy() { bar.animate(true) } else { bar });
+fn player(ui: &mut egui::Ui, app: &mut App) {
+    let Some(pl) = &app.player else {
+        let msg = app.tools.as_ref().err().cloned().unwrap_or_default();
+        ui.centered_and_justified(|ui| ui.label(RichText::new(msg).color(theme::BAD)));
+        return;
+    };
+    let checks = app.checks();
+    let controls_h = 52.0;
+    let avail = ui.available_size();
+    let pic_h = (avail.y - controls_h).max(80.0);
+    // Picture, letterboxed in black.
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail.x, pic_h), Sense::click());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, theme::PICTURE_BG);
+    let [w, h] = pl.size;
+    let aspect = w as f32 / h.max(1) as f32;
+    let (pw, ph) = if rect.width() / rect.height() > aspect {
+        (rect.height() * aspect, rect.height())
+    } else {
+        (rect.width(), rect.width() / aspect)
+    };
+    let pic = egui::Rect::from_center_size(rect.center(), vec2(pw, ph));
+    let full_uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let mode = pl.compare_mode;
+    let mut new_split = None;
+    match pl.texture() {
+        Some(tex) if mode != CompareMode::Off => {
+            // Target on one side of the split, the donor (placed by the plan) on the other, each
+            // fitted into the same picture area.
+            let vertical = mode == CompareMode::Vertical;
+            let split =
+                if vertical { pic.left() + pic.width() * pl.split } else { pic.top() + pic.height() * pl.split };
+            let (a_clip, b_clip) = if vertical {
+                (
+                    egui::Rect::from_min_max(pic.min, pos2(split, pic.bottom())),
+                    egui::Rect::from_min_max(pos2(split, pic.top()), pic.max),
+                )
+            } else {
+                (
+                    egui::Rect::from_min_max(pic.min, pos2(pic.right(), split)),
+                    egui::Rect::from_min_max(pos2(pic.left(), split), pic.max),
+                )
+            };
+            let _ = tex;
+            // Each side: its source's picture, fitted into the same picture area.
+            for (k, clip) in [a_clip, b_clip].into_iter().enumerate() {
+                match pl.side_texture(k) {
+                    Some(t) => {
+                        let [sw, sh] = pl.side_size(k);
+                        let sa = sw as f32 / sh.max(1) as f32;
+                        let (bw, bh) = if pic.width() / pic.height() > sa {
+                            (pic.height() * sa, pic.height())
+                        } else {
+                            (pic.width(), pic.width() / sa)
+                        };
+                        let r = egui::Rect::from_center_size(pic.center(), vec2(bw, bh));
+                        p.with_clip_rect(clip).image(t.id(), r, full_uv, Color32::WHITE);
+                    }
+                    None => {
+                        p.with_clip_rect(clip).text(
+                            clip.center(),
+                            Align2::CENTER_CENTER,
+                            "loading the picture…",
+                            FontId::proportional(12.0),
+                            theme::FAINT,
+                        );
+                    }
+                }
+            }
+            // The split line with a round grip; drag it.
+            let (line_a, line_b) = if vertical {
+                (pos2(split, pic.top()), pos2(split, pic.bottom()))
+            } else {
+                (pos2(pic.left(), split), pos2(pic.right(), split))
+            };
+            p.line_segment([line_a, line_b], Stroke::new(2.0_f32, Color32::from_white_alpha(220)));
+            let knob = egui::Rect::from_center_size(line_a.lerp(line_b, 0.5), vec2(22.0, 22.0));
+            p.circle(knob.center(), 11.0, Color32::from_black_alpha(190), Stroke::new(1.5_f32, Color32::WHITE));
+            let handle = if vertical {
+                egui::Rect::from_min_max(pos2(split - 8.0, pic.top()), pos2(split + 8.0, pic.bottom()))
+            } else {
+                egui::Rect::from_min_max(pos2(pic.left(), split - 8.0), pos2(pic.right(), split + 8.0))
+            };
+            let h = ui.interact(handle, ui.id().with("compare-split"), Sense::drag());
+            if h.hovered() || h.dragged() {
+                ui.ctx().set_cursor_icon(if vertical {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            }
+            if let Some(ptr) = h.interact_pointer_pos().filter(|_| h.dragged()) {
+                let f = if vertical { (ptr.x - pic.left()) / pic.width() } else { (ptr.y - pic.top()) / pic.height() };
+                new_split = Some(f.clamp(0.02, 0.98));
+            }
+            // Which side is which.
+            let names = app.compare_pair().map(|k| if k == 0 { "Target".to_string() } else { format!("D{k}") });
+            let tag = |at: Pos2, text: &str, right: bool| {
+                let g = p.layout_no_wrap(text.to_string(), FontId::proportional(12.0), theme::TEXT);
+                let x = if right { at.x - g.size().x - 14.0 } else { at.x };
+                let r = egui::Rect::from_min_size(pos2(x, at.y), g.size() + vec2(14.0, 6.0));
+                p.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+                p.galley(r.min + vec2(7.0, 3.0), g, theme::TEXT);
+            };
+            if vertical {
+                tag(pos2(split - 10.0, pic.bottom() - 34.0), &names[0], true);
+                tag(pos2(split + 10.0, pic.bottom() - 34.0), &names[1], false);
+            } else {
+                tag(pos2(pic.right() - 10.0, split - 34.0), &names[0], true);
+                tag(pos2(pic.right() - 10.0, split + 10.0), &names[1], true);
+            }
+        }
+        Some(tex) => {
+            p.image(tex.id(), pic, full_uv, Color32::WHITE);
+        }
+        None => {
+            let msg = if app.target.is_none() { "The target's picture appears here" } else { "loading the picture…" };
+            p.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme::FAINT);
+        }
+    }
+    if app.target_info().is_some() {
+        let g = p.layout_no_wrap(hms(pl.position), FontId::monospace(12.0), theme::TEXT);
+        let r = egui::Rect::from_min_size(pos2(pic.left() + 10.0, pic.top() + 10.0), g.size() + vec2(14.0, 6.0));
+        p.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+        p.galley(r.min + vec2(7.0, 3.0), g, theme::TEXT);
+        // What is playing: the A/B side heard right now, and the loop.
+        let x = r.right() + 6.0;
+        let chip = |x: f32, text: String, color: Color32| -> f32 {
+            let g = p.layout_no_wrap(text, FontId::proportional(12.0), color);
+            let r = egui::Rect::from_min_size(pos2(x, pic.top() + 10.0), g.size() + vec2(14.0, 6.0));
+            p.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+            p.rect_stroke(r, 4.0, Stroke::new(1.0_f32, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+            p.galley(r.min + vec2(7.0, 3.0), g, color);
+            r.right() + 6.0
+        };
+        if let Some((a, b)) = pl.loop_range() {
+            chip(x, format!("Loop {} – {}", hms(a), hms(b)), Color32::from_rgb(156, 195, 255));
+        }
+        if let Some(c) = checks.iter().find(|c| c.time.is_some_and(|t| (t - pl.position).abs() < 15.0) && c.warn) {
+            let g = p.layout_no_wrap(format!("check: {}", c.title), FontId::proportional(12.0), theme::WARN_TEXT);
+            let r = egui::Rect::from_min_size(
+                pos2(pic.right() - g.size().x - 34.0, pic.top() + 10.0),
+                g.size() + vec2(24.0, 6.0),
+            );
+            p.rect_filled(r, 4.0, Color32::from_black_alpha(170));
+            icon::diamond(&p, pos2(r.left() + 9.0, r.center().y), 8.0, theme::WARN);
+            p.galley(r.min + vec2(18.0, 3.0), g, theme::WARN_TEXT);
+        }
+    }
+    if let Some(e) = &pl.error {
+        p.text(
+            pos2(pic.left() + 10.0, pic.bottom() - 16.0),
+            Align2::LEFT_CENTER,
+            e,
+            FontId::proportional(12.0),
+            theme::BAD,
+        );
+    }
+    let toggle_key =
+        resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().wants_keyboard_input();
+    ui.add_space(8.0);
+
+    let ready = app.target_info().is_some();
+    let marks: Vec<f64> = checks.iter().filter_map(|c| c.time).collect();
+    let hearing = app.player.as_ref().map(|p| p.hearing()).unwrap_or(0);
+    let (pos, playing, listen, labels, n_orig) = {
+        let pl = app.player.as_ref().unwrap();
+        let spec = pl.spec();
+        (
+            pl.position,
+            pl.playing(),
+            pl.listen,
+            spec.map(|s| s.labels()).unwrap_or_default(),
+            spec.map(|s| s.originals.len()).unwrap_or(0),
+        )
+    };
+    let mut seek = None;
+    let mut toggle = toggle_key && ready;
+    let mut new_listen = None;
+    // The donor and segment the nudge applies to: the dub being heard (else the first dub).
+    let dub_track = if listen.track >= n_orig { listen.track } else { n_orig };
+    let dub = app.player.as_ref().and_then(|p| p.spec()).and_then(|s| s.dub(dub_track)).map(|d| d.label.clone());
+    let donor =
+        dub.as_deref().and_then(|l| l.rsplit("· D").next()).and_then(|d| d.parse::<usize>().ok()).map(|n| n - 1);
+    let segment = donor.and_then(|i| {
+        let a = app.donors.get(i)?.analysis.as_ref()?;
+        if a.segments.len() < 2 || app.donors[i].linear {
+            return None;
+        }
+        Some(a.segments.iter().rposition(|s| s.start <= pos).unwrap_or(0))
+    });
+    let mut nudge_changed = false;
+
+    let strip = ui.available_width();
+    ui.horizontal(|ui| {
+        // As tall as the play button: a smaller row grows only once that button is placed, after
+        // the first button was already centred on the smaller height.
+        ui.set_height(40.0);
+        // Left: transport.
+        // One row, everything on the same centre line (no nested enabled scopes: they break the
+        // row's vertical centring).
+        let left = ui.horizontal_centered(|ui| {
+            if theme::round_button(ui, 34.0, None, ready, "Previous spot to check", |p, r, c| icon::mark_step(p, r, c, -1.0))
+                .clicked()
+            {
+                seek = marks.iter().rev().find(|t| **t < pos - 1.0).copied().or(Some(0.0));
+            }
+            let tip = if playing { "Pause (Space)" } else { "Play (Space)" };
+            if theme::round_button(ui, 40.0, Some(theme::ACCENT), ready, tip, |p, r, c| {
+                if playing { icon::pause_round(p, r, c) } else { icon::play_round(p, r, c) }
+            })
+            .clicked()
+            {
+                toggle = true;
+            }
+            if theme::round_button(ui, 34.0, None, ready, "Next spot to check", |p, r, c| icon::mark_step(p, r, c, 1.0))
+                .clicked()
+            {
+                seek = marks.iter().find(|t| **t > pos + 1.0).copied();
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{} / {}", hms(pos), hms(app.duration()))).monospace().color(theme::TEXT_2))
+                .on_hover_text("← → jump 5 s · , . one frame · Space play/pause");
+            ui.add_space(4.0);
+            let sources = app.compare_sources();
+            let pair = app.compare_pair();
+            let mut pick = None;
+            if let Some(pl) = &mut app.player {
+                if theme::pill_toggle(ui, pl.looping, true, "±5 s", "Loop the 10 s around the playhead; it stays there until you turn it off", |p, c, col| {
+                    icon::loop_arrow(p, c, 16.0, col)
+                })
+                .clicked()
+                {
+                    pl.set_looping(!pl.looping);
+                }
+                let can = sources.len() > 1;
+                let (label, next) = match pl.compare_mode {
+                    CompareMode::Off => ("Compare", CompareMode::Vertical),
+                    CompareMode::Vertical => ("Side by side", CompareMode::Horizontal),
+                    CompareMode::Horizontal => ("Above / below", CompareMode::Off),
+                };
+                let vertical = pl.compare_mode != CompareMode::Horizontal;
+                if theme::pill_toggle(
+                    ui,
+                    pl.compare_mode != CompareMode::Off,
+                    can,
+                    label,
+                    "Two pictures in one, split; drag the line. Click again to change the split, a third time to turn it off.",
+                    |p, c, col| icon::split(p, c, 16.0, col, vertical),
+                )
+                .clicked()
+                {
+                    pl.set_compare_mode(next);
+                }
+                // With more than one donor picture: choose the two sides.
+                if pl.compare_mode != CompareMode::Off && sources.len() > 2 {
+                    let name = |k: usize| sources.iter().find(|s| s.0 == k).map(|s| s.1.clone()).unwrap_or_default();
+                    for side in 0..2 {
+                        if side == 1 {
+                            ui.label(RichText::new("vs").color(theme::FAINT));
+                        }
+                        egui::ComboBox::from_id_salt(("compare-side", side)).width(72.0).selected_text(name(pair[side])).show_ui(ui, |ui| {
+                            for (k, n) in &sources {
+                                if ui.selectable_label(pair[side] == *k, n).clicked() {
+                                    let mut p2 = pair;
+                                    p2[side] = *k;
+                                    pick = Some(p2);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(p2) = pick {
+                app.compare_pick = Some(p2);
+            }
+        });
+        let left_w = left.response.rect.width();
+        // Right: tracks in output order, then A/B apart.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let right = ui.horizontal(|ui| {
+                let ab_on = listen.alternate;
+                // Same pill frame and height as the track switcher, so both share one baseline.
+                let enabled = labels.len() > 1;
+                theme::pill_frame().show(ui, |ui| {
+                    let ab = egui::Button::new(RichText::new("A/B every 2 s").color(if ab_on {
+                        theme::ON_ACCENT
+                    } else {
+                        theme::TEXT_2
+                    }))
+                    .fill(if ab_on { theme::ACCENT } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(13)
+                    .min_size(vec2(0.0, 26.0));
+                    if ui
+                        .add_enabled(enabled, ab)
+                        .on_hover_text("Alternate between the track you hear and the original (or the first dub)")
+                        .clicked()
+                    {
+                        new_listen = Some(crate::player::Listen { track: listen.track, alternate: !ab_on });
+                    }
+                });
+                ui.add_space(10.0);
+                segmented(ui, &labels, listen.track, hearing, n_orig, |k| {
+                    new_listen = Some(crate::player::Listen { track: k, alternate: listen.alternate });
+                });
+            });
+            let right_w = right.response.rect.width();
+            // Centre: nudge of the dub's donor (whole dub or the segment under the playhead).
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let room = strip - left_w - right_w - 24.0;
+                let want = 330.0;
+                ui.add_space(((room - want) / 2.0).max(8.0));
+                let Some(i) = donor.filter(|i| *i < app.donors.len()) else {
+                    ui.label(RichText::new("Nudge appears with a dub").color(theme::FAINT));
+                    return;
+                };
+                let busy = app.busy();
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.label(RichText::new(format!("Nudge D{}", i + 1)).color(theme::MUTED));
+                    let scope = if app.nudge_segment { segment.map(|k| format!("segment {}", k + 1)) } else { None };
+                    egui::ComboBox::from_id_salt("nudge-scope")
+                        .width(100.0)
+                        .selected_text(scope.clone().unwrap_or_else(|| "whole dub".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.nudge_segment, false, "whole dub");
+                            ui.add_enabled_ui(segment.is_some(), |ui| {
+                                ui.selectable_value(&mut app.nudge_segment, true, "segment at playhead");
+                            });
+                        });
+                    let d = &mut app.donors[i];
+                    let value: &mut f64 = match (app.nudge_segment, segment) {
+                        (true, Some(k)) => {
+                            if d.segment_nudges_ms.len() <= k {
+                                d.segment_nudges_ms.resize(k + 1, 0.0);
+                            }
+                            &mut d.segment_nudges_ms[k]
+                        }
+                        _ => &mut d.nudge_ms,
+                    };
+                    let step = |t: &str| egui::Button::new(RichText::new(t).size(13.5)).min_size(vec2(40.0, 30.0));
+                    if ui.add(step("−10")).on_hover_text("10 ms earlier").clicked() {
+                        *value -= 10.0;
+                        nudge_changed = true;
+                    }
+                    nudge_changed |= ui
+                        .add(egui::DragValue::new(value).speed(1.0).range(-5000.0..=5000.0).suffix(" ms"))
+                        .on_hover_text("Positive = later. Verification expects it.")
+                        .drag_stopped();
+                    if ui.add(step("+10")).on_hover_text("10 ms later").clicked() {
+                        *value += 10.0;
+                        nudge_changed = true;
+                    }
+                });
+            });
+        });
+    });
+    if nudge_changed {
+        app.replan();
+    }
+    let pl = app.player.as_mut().unwrap();
+    if let Some(f) = new_split {
+        pl.split = f;
+    }
+    // Keys: ← → jump 5 s, , . one frame (when no text field has the keyboard).
+    if ready && !ui.ctx().wants_keyboard_input() {
+        let (left, right, back, fwd) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Comma),
+                i.key_pressed(egui::Key::Period),
+            )
+        });
+        if left {
+            pl.skip(-5.0);
+        }
+        if right {
+            pl.skip(5.0);
+        }
+        if back {
+            pl.step_frame(-1);
+        }
+        if fwd {
+            pl.step_frame(1);
+        }
+    }
+    if let Some(l) = new_listen {
+        pl.set_listen(l);
+    }
+    if let Some(t) = seek {
+        pl.seek(t);
+    }
+    if toggle {
+        pl.toggle();
+    }
+}
+
+/// Rounded segmented control: target tracks, a divider, then the added tracks. The track heard
+/// right now is filled; while A/B alternates, the fill follows the side being heard and the track
+/// you picked keeps an outline.
+fn segmented(
+    ui: &mut egui::Ui,
+    labels: &[String],
+    current: usize,
+    hearing: usize,
+    n_orig: usize,
+    mut pick: impl FnMut(usize),
+) {
+    // Built right to left (the caller's layout), so walk the labels backwards.
+    theme::pill_frame().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for k in (0..labels.len()).rev() {
+            let heard = k == hearing;
+            let picked_only = k == current && !heard;
+            let b = egui::Button::new(RichText::new(&labels[k]).color(if heard {
+                theme::ON_ACCENT
+            } else {
+                theme::TEXT_2
+            }))
+            .fill(if heard { theme::ACCENT } else { Color32::TRANSPARENT })
+            .stroke(if picked_only { Stroke::new(1.0_f32, theme::ACCENT) } else { Stroke::NONE })
+            .corner_radius(13)
+            .min_size(vec2(0.0, 26.0));
+            let hint = if k < n_orig { "Target track (as it is)" } else { "Added track, as it will be muxed" };
+            if ui.add(b).on_hover_text(hint).clicked() {
+                pick(k);
+            }
+            if k == n_orig && n_orig > 0 {
+                let (r, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+                ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0_f32, theme::LINE));
+            }
+        }
+    });
 }
 
 fn log(ui: &mut egui::Ui, app: &App) {
     egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
         for (k, l) in &app.log {
-            let t = RichText::new(l).monospace();
+            let t = RichText::new(l).monospace().size(12.0);
             ui.label(match k {
                 LogKind::Normal => t,
-                LogKind::Dim => t.weak(),
-                LogKind::Good => t.color(GOOD),
-                LogKind::Warn => t.color(WARN),
-                LogKind::Bad => t.color(BAD),
+                LogKind::Dim => t.color(theme::FAINT),
+                LogKind::Good => t.color(theme::GOOD),
+                LogKind::Warn => t.color(theme::WARN_TEXT),
+                LogKind::Bad => t.color(theme::BAD),
             });
         }
     });
 }
 
 fn confirm(ctx: &egui::Context, app: &mut App) {
-    let out = app.plan.as_ref().and_then(|p| p.as_ref().ok()).map(|p| p.output.display().to_string());
+    let out = app.plan_ok().map(|p| p.output.display().to_string()).unwrap_or_default();
     let mut choice = None;
     egui::Modal::new(egui::Id::new("overwrite")).show(ctx, |ui| {
         ui.set_width(460.0);
-        ui.heading("Overwrite?");
-        ui.label(format!("{} already exists.", out.unwrap_or_default()));
-        ui.add_space(8.0);
+        ui.label(RichText::new("Replace the existing file?").size(17.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(out).color(theme::MUTED));
+        ui.label("It is replaced only after the new file verifies.");
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Overwrite").clicked() {
+            if ui.add(theme::primary("Replace")).clicked() {
                 choice = Some(true);
             }
-            if ui.button("Cancel").clicked() {
+            if ui.add(theme::secondary("Cancel")).clicked() {
                 choice = Some(false);
             }
         });
@@ -352,4 +691,5 @@ fn confirm(ctx: &egui::Context, app: &mut App) {
         Some(false) => app.confirm_overwrite = false,
         None => {}
     }
+    let _ = Phase::Idle;
 }

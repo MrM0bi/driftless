@@ -1,35 +1,49 @@
 //! Unattended smoke test of the real GUI (used from WSL against the Windows build, see
-//! docs/testing.md). With `DRIFTLESS_GUI_SMOKE=<dir>` set, the app analyzes the files given on the
-//! command line as soon as both are probed and saves `<dir>/analyzed.bmp`. With
-//! `DRIFTLESS_GUI_SMOKE_OUT=<file.mkv>` it then muxes and verifies into that file (overwriting it)
-//! and saves `<dir>/muxed.bmp`. `<dir>/log.txt` gets the log; then the window closes.
+//! docs/testing.md). With `DRIFTLESS_GUI_SMOKE=<dir>` set, the app saves the sources step
+//! (`<dir>/sources.bmp`) once the files given on the command line (target, then donors) are probed,
+//! analyzes them and saves `<dir>/analyzed.bmp`.
+//! With `DRIFTLESS_GUI_SMOKE_PLAY=1` it then plays the first spot to check for a few seconds and
+//! saves `<dir>/playing.bmp` (with `DRIFTLESS_GUI_SMOKE_NUDGE=<ms>` after nudging the segment at the
+//! playhead; `_COMPARE`, `_AB`, `_LOOP` turn on the split picture, A/B and the loop). With `DRIFTLESS_GUI_SMOKE_OUT=<file.mkv>` it shows the output step
+//! (`<dir>/output.bmp`), muxes and verifies into that file (overwriting it) and saves
+//! `<dir>/muxed.bmp`. `<dir>/log.txt` gets the log; then the
+//! window closes.
 
-use crate::app::{App, Phase};
+use crate::app::{App, Phase, Step};
 use eframe::egui;
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Default)]
 pub struct Smoke {
     dir: Option<PathBuf>,
+    play: bool,
+    /// Segment nudge (ms) applied at the playhead during the play step.
+    nudge: Option<f64>,
     out: Option<PathBuf>,
     state: State,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
-enum Step {
+enum Shot {
+    Sources,
     #[default]
-    Analyze,
-    Mux,
+    Analyzed,
+    Output,
+    Playing,
+    Muxed,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum State {
     #[default]
     WaitProbe,
-    Running(Step),
-    /// Job done; a few frames to lay out the result, then the screenshot.
-    Settle(Step, u32),
-    WaitShot(Step),
+    Analyzing,
+    /// A few frames to lay out the result, then the screenshot.
+    Settle(Shot, u32),
+    WaitShot(Shot),
+    Playing(Instant),
+    Muxing,
     Done,
 }
 
@@ -37,6 +51,8 @@ impl Smoke {
     pub fn from_env() -> Self {
         Smoke {
             dir: std::env::var_os("DRIFTLESS_GUI_SMOKE").map(PathBuf::from),
+            play: std::env::var_os("DRIFTLESS_GUI_SMOKE_PLAY").is_some(),
+            nudge: std::env::var("DRIFTLESS_GUI_SMOKE_NUDGE").ok().and_then(|v| v.parse().ok()),
             out: std::env::var_os("DRIFTLESS_GUI_SMOKE_OUT").map(PathBuf::from),
             state: State::default(),
         }
@@ -45,15 +61,30 @@ impl Smoke {
     pub fn step(app: &mut App, ctx: &egui::Context) {
         let Some(dir) = app.smoke.dir.clone() else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let probed =
+            app.target.as_ref().is_some_and(|t| t.info.is_some()) && app.donors.iter().all(|d| d.src.info.is_some());
         let state = app.smoke.state;
         app.smoke.state = match state {
-            State::WaitProbe if app.can_analyze() => {
-                app.start_analysis();
-                State::Running(Step::Analyze)
+            State::WaitProbe if probed && app.lanes.thumbs.iter().filter(|t| t.1.is_some()).count() > 20 => {
+                State::Settle(Shot::Sources, 0)
             }
-            State::WaitProbe if app.target_info.as_ref().is_some_and(|r| r.is_err()) => State::Settle(Step::Analyze, 0),
-            State::Running(s) if app.phase == Phase::Idle => State::Settle(s, 0),
-            State::Settle(s, n) if n < 10 => State::Settle(s, n + 1),
+            State::Analyzing if app.phase == Phase::Idle => State::Settle(Shot::Analyzed, 0),
+            State::Playing(since) if since.elapsed().as_secs_f64() > 5.0 => {
+                if let Some(ms) = app.smoke.nudge.take() {
+                    app.nudge_segment = true;
+                    if let Some((i, Some(k))) = app.nudge_focus() {
+                        let d = &mut app.donors[i];
+                        if d.segment_nudges_ms.len() <= k {
+                            d.segment_nudges_ms.resize(k + 1, 0.0);
+                        }
+                        d.segment_nudges_ms[k] = ms;
+                        app.replan();
+                    }
+                }
+                State::Settle(Shot::Playing, 0)
+            }
+            State::Muxing if app.phase == Phase::Idle => State::Settle(Shot::Muxed, 0),
+            State::Settle(s, n) if n < 12 => State::Settle(s, n + 1),
             State::Settle(s, _) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 State::WaitShot(s)
@@ -67,25 +98,73 @@ impl Smoke {
                 });
                 let Some(img) = shot else { return };
                 let _ = std::fs::create_dir_all(&dir);
-                let name = if s == Step::Analyze { "analyzed.bmp" } else { "muxed.bmp" };
+                let name = match s {
+                    Shot::Sources => "sources.bmp",
+                    Shot::Analyzed => "analyzed.bmp",
+                    Shot::Output => "output.bmp",
+                    Shot::Playing => "playing.bmp",
+                    Shot::Muxed => "muxed.bmp",
+                };
                 let _ = std::fs::write(dir.join(name), bmp(&img));
-                let log: Vec<&str> = app.log.iter().map(|(_, l)| l.as_str()).collect();
-                let _ = std::fs::write(dir.join("log.txt"), log.join("\n"));
-                match (&app.smoke.out, s) {
-                    (Some(out), Step::Analyze) if app.can_mux() => {
-                        app.output = out.display().to_string();
-                        app.replan();
-                        app.start_mux(true);
-                        State::Running(Step::Mux)
-                    }
-                    _ => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        State::Done
-                    }
+                let mut log: Vec<String> = app.log.iter().map(|(_, l)| l.clone()).collect();
+                if let Some(p) = &app.player {
+                    log.push(format!(
+                        "player: position {:.2}, frame {:?}, error {:?}",
+                        p.position, p.frame_time, p.error
+                    ));
                 }
+                let _ = std::fs::write(dir.join("log.txt"), log.join("\n"));
+                Self::next(app, s)
             }
             s => s,
         };
+    }
+
+    fn next(app: &mut App, after: Shot) -> State {
+        if after == Shot::Sources {
+            if app.can_analyze() {
+                app.start_analysis();
+                return State::Analyzing;
+            }
+            return State::Settle(Shot::Analyzed, 0);
+        }
+        if after == Shot::Output {
+            app.start_mux(true);
+            return State::Muxing;
+        }
+        if after == Shot::Analyzed && app.smoke.play {
+            let t = app.checks().iter().find_map(|c| c.time).unwrap_or(app.duration() / 2.0);
+            let env = |k: &str| std::env::var_os(k).is_some();
+            if let Some(p) = &mut app.player {
+                if env("DRIFTLESS_GUI_SMOKE_COMPARE") {
+                    p.set_compare_mode(crate::player::CompareMode::Vertical);
+                }
+                if env("DRIFTLESS_GUI_SMOKE_AB") {
+                    let mut l = p.listen;
+                    l.alternate = true;
+                    p.set_listen(l);
+                }
+                p.seek((t - 2.0).max(0.0));
+                p.set_looping(env("DRIFTLESS_GUI_SMOKE_LOOP"));
+                p.play();
+            }
+            return State::Playing(Instant::now());
+        }
+        if after != Shot::Muxed {
+            if let Some(p) = &mut app.player {
+                p.pause();
+            }
+            if let Some(out) = app.smoke.out.clone() {
+                if app.plan_ok().is_some() {
+                    app.output = out.display().to_string();
+                    app.replan();
+                    app.step = Step::Output;
+                    return State::Settle(Shot::Output, 0);
+                }
+            }
+        }
+        app.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        State::Done
     }
 }
 

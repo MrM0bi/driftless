@@ -71,6 +71,10 @@ scripts/media-test.sh          # full mux + verify on both test sets
 scripts/windows-build.sh       # Windows .exe files from Linux (cargo-zigbuild + zig)
 ```
 
+The GUI's player uses cpal (ALSA on Linux): Linux builds need `libasound2-dev` (or `PKG_CONFIG_PATH` to
+an `alsa.pc` for the installed `libasound.so.2`). GUI visual decisions: `DESIGN.md`; product context:
+`PRODUCT.md`.
+
 CI (Woodpecker, `.woodpecker.yaml`): fmt, clippy, tests on Linux, a Windows type-check (clippy for
 `x86_64-pc-windows-gnu`) and the conventional PR title. Steps run one after another; parallel steps
 sharing `CARGO_HOME` stalled for an hour.
@@ -82,6 +86,6 @@ sharing `CARGO_HOME` stalled for an hour.
 | Algorithm: features, search, fit, segments, rendering, verification | `docs/algorithm.md` |
 | CLI commands, options, exit codes, report JSON | `docs/cli.md` (+ `driftless --help`) |
 | Test media, expected results, regression tests | `docs/testing.md` |
-| Roadmap (phases 1-4) and open ideas | `docs/roadmap.md` |
+| Roadmap and open ideas | `docs/roadmap.md` |
 | Change workflow | `docs/implementation-checklist.md` |
 | Behaviour specs | `openspec/specs/<capability>/spec.md` |

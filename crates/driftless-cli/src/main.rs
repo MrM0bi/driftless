@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use driftless_core::analyze::{self, AnalyzeOptions};
 use driftless_core::pipeline::{self, MuxOptions};
 use driftless_core::plan::{
-    ALL_TRACKS, DefaultAudio, DonorOptions, Kind, Muxer, Source, TrackId, TrackNames, parse_list,
+    ALL_TRACKS, DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source, TrackId, TrackNames, parse_list,
 };
 use driftless_core::{Analysis, Codec, Event, MediaInfo, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
 use driftless_core::{report, verify};
@@ -154,10 +154,12 @@ struct TrackOpts {
     /// Target subtitle tracks to keep: all, none, or a list like 0,2.
     #[arg(long, default_value = "all", value_parser = parse_keep)]
     keep_subs: Keep,
-    /// Language of added tracks (any ISO 639 form): `ger` for every added audio track, or `D1:a0=ger`.
+    /// Language (any ISO 639 form): `ger` for every added audio track, `D1:a0=ger` for one added
+    /// track, `T:a0=eng` to retag a kept target track.
     #[arg(long)]
     lang: Vec<String>,
-    /// Title of added tracks: `German` or `D1:a0=German`. Default: the source title or language name.
+    /// Title: `German` for every added audio track, `D1:a0=German` or `T:a0=English (original)`.
+    /// Default: the source title or language name.
     #[arg(long)]
     title: Vec<String>,
     /// Codec of added audio: auto (copy when no stretch/splice is needed, else flac), copy, flac, aac, ac3, eac3, opus.
@@ -181,6 +183,19 @@ struct TrackOpts {
     /// Muxer: auto (mkvmerge for Matroska targets when installed, else ffmpeg), ffmpeg, mkvmerge.
     #[arg(long, default_value = "auto", value_parser = ["auto", "ffmpeg", "mkvmerge"])]
     muxer: String,
+    /// Extra nudge for one segment of a donor's plan: `D1:3=40` (segment 3 of donor 1, +40 ms).
+    #[arg(long, allow_negative_numbers = true)]
+    segment_nudge_ms: Vec<String>,
+    /// ffmpeg -max_interleave_delta 0: wait for every stream when interleaving (fixes silent audio at
+    /// stream joins; applied automatically when ffmpeg warns that it forced the interleaving).
+    #[arg(long)]
+    strict_interleave: bool,
+    /// Leave out the target's chapters.
+    #[arg(long)]
+    no_chapters: bool,
+    /// Leave out the target's attachments (fonts, cover images).
+    #[arg(long)]
+    no_attachments: bool,
 }
 
 #[derive(Clone)]
@@ -355,6 +370,7 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
                 subs: mine.iter().filter(|x| x.kind == Kind::Subtitle).map(|x| x.order).collect(),
                 names: vec![],
                 nudge: 0.0,
+                segment_nudges: vec![],
                 linear: c.linear,
             }
         })
@@ -377,14 +393,32 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
         }
     }
     // Language and title: keyed entries for one track, a plain value for every added audio track.
+    let mut target_names: Vec<(Kind, usize, TrackNames)> = Vec::new();
     for (list, is_lang) in [(&t.lang, true), (&t.title, false)] {
         for e in list {
             let (k, v) = keyed(e);
             let ids: Vec<TrackId> = match k {
-                Some(k) => vec![parse_track(k).map_err(|m| anyhow::anyhow!(m))?],
+                Some(k) => {
+                    vec![TrackId::parse(k).ok_or_else(|| anyhow::anyhow!("{e}: expected e.g. D1:a0=… or T:a0=…"))?]
+                }
                 None => (0..n_donors).map(|i| TrackId::new(Source::Donor(i), Kind::Audio, ALL_TRACKS)).collect(),
             };
             for id in ids {
+                if id.source == Source::Target {
+                    let entry = match target_names.iter_mut().find(|n| n.0 == id.kind && n.1 == id.order) {
+                        Some(x) => x,
+                        None => {
+                            target_names.push((id.kind, id.order, TrackNames::default()));
+                            target_names.last_mut().unwrap()
+                        }
+                    };
+                    if is_lang {
+                        entry.2.language = Some(v.to_string())
+                    } else {
+                        entry.2.title = Some(v.to_string())
+                    }
+                    continue;
+                }
                 let Source::Donor(i) = id.source else { continue };
                 let Some(d) = donors.get_mut(i) else { bail!("{e}: no donor {}", i + 1) };
                 let entry = match d.names.iter_mut().find(|n| n.0 == id.kind && n.1 == id.order) {
@@ -397,6 +431,20 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
                 if is_lang { entry.2.language = Some(v.to_string()) } else { entry.2.title = Some(v.to_string()) }
             }
         }
+    }
+    for e in &t.segment_nudge_ms {
+        let (k, v) = keyed(e);
+        let bad = || anyhow::anyhow!("--segment-nudge-ms {e}: expected e.g. D1:3=40 (donor 1, segment 3, +40 ms)");
+        let (d, seg) = k.and_then(|k| k.split_once(':')).ok_or_else(bad)?;
+        let i =
+            d.trim_start_matches(['D', 'd']).parse::<usize>().ok().and_then(|i| i.checked_sub(1)).ok_or_else(bad)?;
+        let seg = seg.parse::<usize>().ok().and_then(|x| x.checked_sub(1)).ok_or_else(bad)?;
+        let ms: f64 = v.parse().map_err(|_| bad())?;
+        let Some(d) = donors.get_mut(i) else { bail!("--segment-nudge-ms {e}: no donor {}", i + 1) };
+        if d.segment_nudges.len() <= seg {
+            d.segment_nudges.resize(seg + 1, 0.0);
+        }
+        d.segment_nudges[seg] = ms / 1000.0;
     }
     let default_audio = match t.default.as_deref() {
         None => DefaultAudio::Keep,
@@ -417,6 +465,12 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
         no_fill: t.no_fill,
         muxer: Muxer::parse(&t.muxer),
         mkvmerge_available: tools.mkvmerge.is_some(),
+        target_names,
+        tweaks: MuxTweaks {
+            strict_interleave: t.strict_interleave,
+            drop_chapters: t.no_chapters,
+            drop_attachments: t.no_attachments,
+        },
     })
 }
 
@@ -530,6 +584,7 @@ fn run(cmd: Cmd, term: &Term) -> Result<i32> {
                     ref_track,
                     language: o.audio.get(new).and_then(|a| a.language.clone()),
                     offset: expect_ms / 1000.0,
+                    extra: vec![],
                 }],
                 new_subs: vec![],
             };

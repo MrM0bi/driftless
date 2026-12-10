@@ -172,6 +172,10 @@ pub struct Gap {
     /// Placed by matching the donor's picture to the target's (frame-accurate).
     #[serde(default)]
     pub by_video: bool,
+    /// Level of the dub relative to the original around this gap (dB): the original audio that
+    /// fills it is matched to the dub next to it. `None`: the film-wide `fill_gain_db` applies.
+    #[serde(default)]
+    pub gain_db: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -215,6 +219,22 @@ pub fn pick_target_track(t: &MediaInfo, explicit: Option<usize>) -> Result<usize
         return Ok(i);
     }
     Ok(t.audio.iter().find(|a| a.default).map(|a| a.order).unwrap_or(0))
+}
+
+/// Target reference when none is chosen: a track in a language the donor also has (original
+/// against original correlates best), preferring the default-flagged one; else the default-flagged
+/// or first track.
+pub fn pick_reference_pair(t: &MediaInfo, d: &MediaInfo) -> Result<usize> {
+    let shared =
+        |a: &&AudioStream| a.language.as_ref().is_some_and(|l| d.audio.iter().any(|x| x.language.as_ref() == Some(l)));
+    let fallback = pick_target_track(t, None)?;
+    Ok(t.audio
+        .iter()
+        .filter(shared)
+        .find(|a| a.default)
+        .or_else(|| t.audio.iter().find(shared))
+        .map(|a| a.order)
+        .unwrap_or(fallback))
 }
 
 /// The dub to add: explicit, else the first donor track whose language the target lacks, else
@@ -270,7 +290,10 @@ pub fn analyze(
     opts: &AnalyzeOptions,
     progress: &dyn Progress,
 ) -> Result<Analysis> {
-    let t_track = pick_target_track(target, opts.target_track)?;
+    let t_track = match opts.target_track {
+        Some(_) => pick_target_track(target, opts.target_track)?,
+        None => pick_reference_pair(target, donor)?,
+    };
     let dub = pick_dub_track(target, donor, opts.dub_track)?;
     let d_track = match opts.ref_track {
         Some(i) => pick_dub_track(target, donor, Some(i))?,
@@ -364,17 +387,42 @@ pub fn analyze(
         if first.offset > GAP_MIN {
             gaps.insert(
                 0,
-                Gap { start: 0.0, end: first.offset, kind: GapKind::Lead, uncertainty: 0.0, by_video: false },
+                Gap {
+                    start: 0.0,
+                    end: first.offset,
+                    kind: GapKind::Lead,
+                    uncertainty: 0.0,
+                    by_video: false,
+                    gain_db: None,
+                },
             );
         }
     }
     if let Some(last) = segments.last() {
         let end = env_dub.duration() / speed.factor + last.offset;
         if span - end > GAP_MIN {
-            gaps.push(Gap { start: end, end: span, kind: GapKind::Tail, uncertainty: 0.0, by_video: false });
+            gaps.push(Gap {
+                start: end,
+                end: span,
+                kind: GapKind::Tail,
+                uncertainty: 0.0,
+                by_video: false,
+                gain_db: None,
+            });
         }
     }
     let fill_gain_db = level_difference(&env_t.data, &dub_warped, &probes, &segments);
+    // Each gap is matched to the dub around it (scene loudness changes over a film).
+    for g in gaps.iter_mut() {
+        let near: Vec<Probe> = probes
+            .iter()
+            .filter(|p| p.target_time > g.start - 120.0 && p.target_time < g.end + 120.0)
+            .cloned()
+            .collect();
+        if near.iter().filter(|p| p.confident).count() >= 3 {
+            g.gain_db = Some(level_difference(&env_t.data, &dub_warped, &near, &segments));
+        }
+    }
     for g in gaps.iter().filter(|g| g.uncertainty > 2.0) {
         warnings.push(format!(
             "a cut scene near {:.0} s could only be placed to ±{:.0} s (little shared sound there): \
@@ -651,7 +699,7 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
                 // offset is proven, the original audio (in sync by definition) fills the rest.
                 let (cut, uncertainty) = locate_gap(ft, fd, t0, t1, a, b, jump);
                 let (g0, g1) = ((cut - uncertainty).max(0.0), (cut + jump + uncertainty).min(span));
-                gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty, by_video: false });
+                gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty, by_video: false, gain_db: None });
                 (g0, g1)
             } else {
                 let t = locate_step(ft, fd, prev.last, l.first, a, b);

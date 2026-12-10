@@ -17,12 +17,15 @@ use crate::probe::MediaInfo;
 use crate::progress::Cancelled;
 use crate::{Progress, Tools};
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// Crossfade length at segment boundaries.
 const CROSSFADE: f64 = 0.010;
+/// Fade into and out of a gap filled with the original audio.
+const GAP_FADE: f64 = 0.040;
 /// How far back (seconds) a later segment may reach into already-read donor audio.
 const KEEP_BACK: f64 = 120.0;
 
@@ -119,7 +122,7 @@ pub fn render(
     donors: &[MediaInfo],
     dest: &Path,
     progress: &dyn Progress,
-) -> Result<()> {
+) -> Result<MuxReport> {
     let mut guard = Sidecars(vec![]);
     let mut sides = Vec::new();
     for (i, (dp, donor)) in plan.donors.iter().zip(donors).enumerate() {
@@ -166,9 +169,90 @@ pub fn render(
     }
     progress.stage(&format!("muxing with {}", if plan.muxer == Muxer::Mkvmerge { "mkvmerge" } else { "ffmpeg" }));
     match plan.muxer {
-        Muxer::Ffmpeg => assemble_ffmpeg(tools, plan, target, &sides, dest, progress),
+        Muxer::Ffmpeg => assemble_ffmpeg_fixing(tools, plan, target, &sides, dest, progress),
         Muxer::Mkvmerge => assemble_mkvmerge(tools, plan, target, &sides, dest, progress),
     }
+}
+
+/// What the muxer warned about, and what driftless did about it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MuxReport {
+    pub warnings: Vec<String>,
+    pub fixes: Vec<String>,
+}
+
+/// Extra ffmpeg flags chosen after a warning.
+#[derive(Clone, Copy, Default)]
+struct Retry {
+    strict_interleave: bool,
+    big_queue: bool,
+}
+
+/// Warnings ffmpeg prints that driftless knows how to fix by muxing again.
+const FORCED_INTERLEAVE: &str = "Delay between the first packet and last packet in the muxing queue";
+const QUEUE_FULL: &str = "Too many packets buffered for output stream";
+
+/// Assemble with ffmpeg; on a known warning or error, mux again with its fix (once per fix).
+fn assemble_ffmpeg_fixing(
+    tools: &Tools,
+    plan: &Plan,
+    target: &MediaInfo,
+    sides: &[Side],
+    dest: &Path,
+    progress: &dyn Progress,
+) -> Result<MuxReport> {
+    let mut retry = Retry { strict_interleave: plan.tweaks.strict_interleave, big_queue: false };
+    let mut report = MuxReport::default();
+    loop {
+        match assemble_ffmpeg(tools, plan, target, sides, dest, progress, retry) {
+            Err(e) if format!("{e:#}").contains(QUEUE_FULL) && !retry.big_queue => {
+                report
+                    .fixes
+                    .push("ffmpeg's muxing queue overflowed; muxed again with -max_muxing_queue_size 9999".into());
+                progress.info("muxing queue overflowed: muxing again with a larger queue");
+                retry.big_queue = true;
+            }
+            Err(e) => return Err(e),
+            Ok(stderr) => {
+                let warnings = warning_lines(&stderr);
+                if warnings.iter().any(|w| w.contains(FORCED_INTERLEAVE)) && !retry.strict_interleave {
+                    report.warnings.extend(warnings);
+                    report.fixes.push(
+                        "ffmpeg forced the interleaving (a stream lagged more than 10 s); muxed again with \
+                         -max_interleave_delta 0"
+                            .into(),
+                    );
+                    progress.info("ffmpeg forced the interleaving: muxing again with -max_interleave_delta 0");
+                    retry.strict_interleave = true;
+                    continue;
+                }
+                for w in &warnings {
+                    progress.info(&format!("ffmpeg: {w}"));
+                }
+                report.warnings.extend(warnings);
+                return Ok(report);
+            }
+        }
+    }
+}
+
+/// Distinct, meaningful warning lines from ffmpeg's stderr (at most 20).
+fn warning_lines(stderr: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in stderr.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Last message repeated")) {
+        // "[matroska @ 0x55d...] message" -> "matroska: message"
+        let clean = match l.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((who, msg)) => format!("{}: {}", who.split(" @ ").next().unwrap_or(who), msg.trim()),
+            None => l.to_string(),
+        };
+        if !v.contains(&clean) {
+            v.push(clean);
+        }
+        if v.len() >= 20 {
+            break;
+        }
+    }
+    v
 }
 
 fn codec_name(c: Codec) -> &'static str {
@@ -183,7 +267,8 @@ fn codec_name(c: Codec) -> &'static str {
 }
 
 /// Run an ffmpeg that writes `-progress pipe:1`, reporting fractions of `total` seconds.
-fn run_ffmpeg_progress(mut cmd: Command, total: f64, what: &str, progress: &dyn Progress) -> Result<()> {
+/// Returns ffmpeg's stderr (warnings, when the log level lets them through).
+fn run_ffmpeg_progress(mut cmd: Command, total: f64, what: &str, progress: &dyn Progress) -> Result<String> {
     cmd.args(["-progress", "pipe:1", "-nostats"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().with_context(|| format!("failed to start ffmpeg ({what})"))?;
     let err = drain_stderr(&mut child);
@@ -202,11 +287,12 @@ fn run_ffmpeg_progress(mut cmd: Command, total: f64, what: &str, progress: &dyn 
         }
     }
     let status = child.wait()?;
+    let err = err.join().unwrap_or_default();
     if !status.success() {
-        bail!("ffmpeg {what} failed: {}", err.join().unwrap_or_default().trim());
+        bail!("ffmpeg {what} failed: {}", err.trim());
     }
     progress.fraction(1.0);
-    Ok(())
+    Ok(err)
 }
 
 /// Stream-copy a donor audio track shifted by the (single, non-negative) offset.
@@ -227,7 +313,7 @@ fn render_copy(
         .args(["-map", &format!("0:a:{}", a.track), "-c", "copy", "-t", &format!("{duration:.3}")])
         .args(["-f", "matroska"])
         .arg(dest);
-    run_ffmpeg_progress(cmd, duration, "copy", progress)
+    run_ffmpeg_progress(cmd, duration, "copy", progress).map(|_| ())
 }
 
 /// `setts` expression mapping donor timestamps onto the target timeline, piecewise per segment.
@@ -423,8 +509,11 @@ fn assemble_ffmpeg(
     sides: &[Side],
     dest: &Path,
     progress: &dyn Progress,
-) -> Result<()> {
+    retry: Retry,
+) -> Result<String> {
     let mut cmd = tools.ffmpeg();
+    // Let warnings through (the shared flags say "error"; the last -loglevel wins).
+    cmd.args(["-loglevel", "warning"]);
     // -copyts: every input keeps its timestamps (the sidecars are already on the target timeline).
     cmd.arg("-y").arg("-copyts").arg("-i").arg(&target.path);
     for s in sides {
@@ -443,7 +532,24 @@ fn assemble_ffmpeg(
     for (i, _) in sides.iter().enumerate().filter(|(_, s)| s.sub) {
         cmd.args(["-map".to_string(), format!("{}:s:0", i + 1)]);
     }
-    cmd.args(["-map", "0:t?", "-c", "copy"]);
+    if !plan.tweaks.drop_attachments {
+        cmd.args(["-map", "0:t?"]);
+    }
+    cmd.args(["-c", "copy"]);
+    if plan.tweaks.drop_chapters {
+        cmd.args(["-map_chapters", "-1"]);
+    }
+    for r in &plan.target_renames {
+        let list = if r.kind == crate::plan::Kind::Audio { &plan.target_audio } else { &plan.target_subs };
+        let Some(n) = list.iter().position(|&o| o == r.order) else { continue };
+        let spec = format!("{}:{n}", if r.kind == crate::plan::Kind::Audio { 'a' } else { 's' });
+        if let Some(l) = &r.language {
+            cmd.args([format!("-metadata:s:{spec}"), format!("language={l}")]);
+        }
+        if let Some(t) = &r.title {
+            cmd.args([format!("-metadata:s:{spec}"), format!("title={t}")]);
+        }
+    }
     for (n, &t) in plan.target_subs.iter().enumerate() {
         if target.subtitles[t].codec == "mov_text" {
             cmd.args([format!("-c:s:{n}"), "srt".into()]);
@@ -482,6 +588,12 @@ fn assemble_ffmpeg(
             cmd.args([format!("-disposition:a:{n}"), if default { "+default" } else { "-default" }.into()]);
         }
     }
+    if retry.strict_interleave {
+        cmd.args(["-max_interleave_delta", "0"]);
+    }
+    if retry.big_queue {
+        cmd.args(["-max_muxing_queue_size", "9999"]);
+    }
     cmd.args(["-f", "matroska"]).arg(dest);
     run_ffmpeg_progress(cmd, target.duration, "mux", progress)
 }
@@ -511,7 +623,7 @@ fn assemble_mkvmerge(
     sides: &[Side],
     dest: &Path,
     progress: &dyn Progress,
-) -> Result<()> {
+) -> Result<MuxReport> {
     let mkvmerge = tools.mkvmerge.as_ref().context("mkvmerge not found")?;
     let (aids, sids) = mkvmerge_ids(mkvmerge, &target.path)?;
     if aids.len() != target.audio.len() || sids.len() != target.subtitles.len() {
@@ -539,6 +651,22 @@ fn assemble_mkvmerge(
     for (n, default) in audio_default_flags(plan) {
         if n < plan.target_audio.len() {
             cmd.args(["--default-track-flag", &format!("{}:{}", aids[plan.target_audio[n]], u8::from(default))]);
+        }
+    }
+    if plan.tweaks.drop_chapters {
+        cmd.arg("--no-chapters");
+    }
+    if plan.tweaks.drop_attachments {
+        cmd.arg("--no-attachments");
+    }
+    for r in &plan.target_renames {
+        let ids = if r.kind == crate::plan::Kind::Audio { &aids } else { &sids };
+        let Some(id) = ids.get(r.order) else { continue };
+        if let Some(l) = &r.language {
+            cmd.args(["--language", &format!("{id}:{l}")]);
+        }
+        if let Some(t) = &r.title {
+            cmd.args(["--track-name", &format!("{id}:{t}")]);
         }
     }
     cmd.arg(&target.path);
@@ -579,11 +707,16 @@ fn assemble_mkvmerge(
     if status.code().is_none_or(|c| c >= 2) {
         bail!("mkvmerge failed: {} {}", msgs.join("; "), err.join().unwrap_or_default().trim());
     }
+    let mut report = MuxReport::default();
     for m in msgs.iter().filter(|m| m.starts_with("#GUI#warning")) {
-        progress.info(&format!("mkvmerge: {}", m.trim_start_matches("#GUI#warning ")));
+        let w = format!("mkvmerge: {}", m.trim_start_matches("#GUI#warning ").trim());
+        progress.info(&w);
+        if !report.warnings.contains(&w) {
+            report.warnings.push(w);
+        }
     }
     progress.fraction(1.0);
-    Ok(())
+    Ok(report)
 }
 
 /// Priming samples an ffmpeg encoder puts in front of the audio that Matroska playback does not
@@ -634,9 +767,14 @@ pub fn route(
     let xf = ((CROSSFADE * r) as i64).max(1);
     let mut src = Source::new(src, ch, (KEEP_BACK * r) as i64, w.src_base);
     let mut fill = fill.map(|f| Source::new(f, ch, (KEEP_BACK * r) as i64, w.fill_base));
-    let gain = 10f32.powf(dp.fill_gain_db as f32 / 20.0);
+    // Per gap: frames and the gain matching the original audio to the dub around it.
     let gaps: Vec<(i64, i64)> =
         dp.gaps.iter().map(|g| ((g.start * r).round() as i64, (g.end * r).round() as i64)).collect();
+    let gains: Vec<f32> =
+        dp.gaps.iter().map(|g| 10f32.powf(g.gain_db.unwrap_or(dp.fill_gain_db) as f32 / 20.0)).collect();
+    // Fades into and out of a gap: longer than a splice crossfade, so the change of voice and
+    // room is less abrupt.
+    let gf = ((GAP_FADE * r) as i64).max(1);
     let mut out = BufWriter::with_capacity(1 << 20, dst);
     let mut frame = vec![0f32; ch];
     let mut a = vec![0f32; ch];
@@ -671,8 +809,9 @@ pub fn route(
         if in_gap {
             let (gs, ge) = gaps[gi];
             // Weight of the gap content: ramps over `xf` at both edges (none at the file start).
-            let wt = (((n - gs) as f32 / xf as f32).min((ge - n) as f32 / xf as f32)).clamp(0.0, 1.0);
-            let wt = if gs <= 0 { ((ge - n) as f32 / xf as f32).clamp(0.0, 1.0) } else { wt };
+            let wt = (((n - gs) as f32 / gf as f32).min((ge - n) as f32 / gf as f32)).clamp(0.0, 1.0);
+            let wt = if gs <= 0 { ((ge - n) as f32 / gf as f32).clamp(0.0, 1.0) } else { wt };
+            let gain = gains[gi];
             match fill.as_mut() {
                 Some(fs) => fs.read_frame(n, &mut f)?,
                 None => f.fill(0.0),
@@ -774,6 +913,7 @@ mod tests {
             speed: Speed::ONE,
             segments,
             nudge: 0.0,
+            segment_nudges: vec![],
             fill: !gaps.is_empty(),
             gaps,
             fill_gain_db: 0.0,
@@ -804,7 +944,7 @@ mod tests {
         let (src, orig) = (v(0.0), v(0.5));
         let plan = dp(
             vec![PlanSegment { start: 0.0, offset: 0.0 }, PlanSegment { start: 10.0, offset: 5.0 }],
-            vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0, by_video: false }],
+            vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0, by_video: false, gain_db: None }],
         );
         let mut out = Vec::new();
         let w = Window { start: 0, end: 13, src_base: 0, fill_base: 0 };

@@ -116,3 +116,23 @@ output path equal to an input.
 #### Scenario: Output exists
 - **WHEN** the output path exists and `--force` is absent
 - **THEN** the command fails before decoding anything
+
+### Requirement: Track names, clean-ups and muxer warnings
+
+Kept target tracks SHALL be renamable (language, title) like added ones. Chapters and attachments
+SHALL be removable on request. The muxer's warnings SHALL be collected and reported with the result;
+ffmpeg's "forced the interleaving" warning SHALL trigger one re-mux with `-max_interleave_delta 0`
+and "Too many packets buffered" one with `-max_muxing_queue_size 9999`, both reported as fixes.
+
+#### Scenario: Forced interleaving
+- **WHEN** ffmpeg warns that it forced the interleaving
+- **THEN** the output is muxed again with `-max_interleave_delta 0` and the result names the fix
+
+### Requirement: Segment nudges
+
+Besides a nudge for a whole donor, each of its plan segments SHALL take an extra nudge; verification
+SHALL expect the combined offset per segment.
+
+#### Scenario: One segment moved
+- **WHEN** segment 3 of D1 gets +40 ms
+- **THEN** only that stretch of the added track moves, and verification still passes

@@ -27,8 +27,8 @@ or `s` and the 0-based position among that file's tracks of the kind.
 | `-a, --add D1:a0` | per donor: first audio language the target lacks | donor tracks to add (repeatable). A donor with at least one `--add` contributes exactly those tracks; subtitles only via `--add` |
 | `--keep-audio` | `all` | target audio tracks to keep: `all`, `none` or `0,2` |
 | `--keep-subs` | `all` | target subtitle tracks to keep |
-| `--lang L` | track tag, else guessed from the donor file name | `ger` for every added audio track, or `D1:a0=ger` / `D2:s0=fre` for one track. Any ISO 639 form or English name; stored as 639-2/B |
-| `--title T` | source title, else the language name | same forms as `--lang` |
+| `--lang L` | track tag, else guessed from the donor file name | `ger` for every added audio track, `D1:a0=ger` / `D2:s0=fre` for one added track, `T:a0=eng` to retag a kept target track; `und` = undetermined. Any ISO 639 form or English name; stored as 639-2/B |
+| `--title T` | source title, else the language name | same forms as `--lang` (target tracks too) |
 | `--codec C` | `auto` | added audio: `auto` copies the donor packets when speed is 1, there is one segment, the offset is not negative and nothing is filled, otherwise FLAC. Also `copy`, `flac`, `aac`, `ac3`, `eac3`, `opus` |
 | `--bitrate B` | ~96k per channel | lossy codecs only |
 | `--sample-rate N` | 48000 | re-encoded tracks; `0` keeps the donor's (Opus is always 48 kHz) |
@@ -36,6 +36,9 @@ or `s` and the 0-based position among that file's tracks of the kind.
 | `--nudge-ms N` | 0 | manual shift on top of the measurement (positive delays): `40` for every donor, `D2=40` for one; verification expects it |
 | `--no-fill` | off | leave stretches without dub (before it starts, after it ends, scenes it lacks) silent instead of filling them with the target's original audio |
 | `--muxer M` | `auto` | `auto`: mkvmerge when installed and the target is Matroska, else ffmpeg. Also `ffmpeg`, `mkvmerge` |
+| `--segment-nudge-ms D1:3=40` | none | extra nudge for one segment of a donor's plan (segments numbered from 1 as in the report); verification expects it |
+| `--strict-interleave` | off | ffmpeg `-max_interleave_delta 0`: wait for every stream when interleaving (silent audio at stream joins). Applied automatically when ffmpeg warns that it forced the interleaving |
+| `--no-chapters`, `--no-attachments` | off | leave the target's chapters / attachments out |
 
 Subtitles of a donor are retimed with the same map as its audio (speed and every edit step);
 `mov_text` becomes SRT.
@@ -64,6 +67,9 @@ Subtitles of a donor are retimed with the same map as its audio (speed and every
   runtime.
 - `--integrity` also hashes every kept target stream in target and output (`ffmpeg -f streamhash`)
   and requires them to match; this reads both files completely.
+- The muxer's warnings are printed and kept in the result. Known ffmpeg problems are fixed by muxing
+  again: "forced the interleaving" → `-max_interleave_delta 0`; "Too many packets buffered" →
+  `-max_muxing_queue_size 9999`.
 - `--report FILE` writes `{analyses, plan, verification}` as JSON.
 
 ## batch

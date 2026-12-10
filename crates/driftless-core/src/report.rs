@@ -141,8 +141,11 @@ pub fn plan_lines(p: &Plan, target: &MediaInfo, donors: &[MediaInfo]) -> Vec<Str
         if dp.segments.len() == 1 {
             l.push(format!("    delay   {:+.3} s", dp.segments[0].offset));
         } else {
-            for s in &dp.segments {
-                l.push(format!("    from {}  delay {:+.3} s", hms(s.start), s.offset));
+            for (k, s) in dp.segments.iter().enumerate() {
+                let extra = dp.segment_nudges.get(k).copied().unwrap_or(0.0);
+                let note =
+                    if extra != 0.0 { format!("  (segment nudge {:+.0} ms)", extra * 1000.0) } else { String::new() };
+                l.push(format!("    from {}  delay {:+.3} s{note}", hms(s.start), s.offset));
             }
         }
         if dp.nudge != 0.0 {
@@ -179,6 +182,30 @@ pub fn plan_lines(p: &Plan, target: &MediaInfo, donors: &[MediaInfo]) -> Vec<Str
                 s.language.as_deref().unwrap_or("und")
             ));
         }
+    }
+    for r in &p.target_renames {
+        let what = if r.kind == crate::plan::Kind::Audio { "audio" } else { "subtitles" };
+        let mut parts = Vec::new();
+        if let Some(lang) = &r.language {
+            parts.push(format!("language {lang}"));
+        }
+        if let Some(t) = &r.title {
+            parts.push(format!("title \"{t}\""));
+        }
+        l.push(format!("  rename  target {what} #{}: {}", r.order, parts.join(", ")));
+    }
+    let mut tw = Vec::new();
+    if p.tweaks.strict_interleave {
+        tw.push("strict interleaving (-max_interleave_delta 0)");
+    }
+    if p.tweaks.drop_chapters {
+        tw.push("no chapters");
+    }
+    if p.tweaks.drop_attachments {
+        tw.push("no attachments");
+    }
+    if !tw.is_empty() {
+        l.push(format!("  options {}", tw.join(", ")));
     }
     let muxer = if p.muxer == crate::plan::Muxer::Mkvmerge { "mkvmerge" } else { "ffmpeg" };
     l.push(format!("  muxer   {muxer} ({})", p.muxer_reason));

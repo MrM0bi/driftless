@@ -95,8 +95,9 @@ run on the Windows side; ffmpeg 9.1 from winget is on the Windows PATH. The GUI 
 smoke mode (`openspec/specs/gui/spec.md`), driven from WSL through `cmd.exe`:
 
 ```bash
-cmd.exe /c 'set DRIFTLESS_GUI_SMOKE=C:\Temp\smoke&& set DRIFTLESS_GUI_SMOKE_OUT=S:\Temp\test.mkv&& driftless-gui.exe TARGET DONOR'
-# C:\Temp\smoke: analyzed.bmp, muxed.bmp, log.txt (without _OUT: analysis only, nothing written)
+cmd.exe /c smoke.bat   # sets DRIFTLESS_GUI_SMOKE=C:\Temp\smoke, optional _PLAY=1 and _OUT=S:\Temp\test.mkv,
+                       # then runs driftless-gui.exe TARGET DONOR... (a .bat keeps paths with spaces intact)
+# C:\Temp\smoke: sources.bmp, analyzed.bmp, playing.bmp, output.bmp, muxed.bmp, log.txt
 ```
 
 Results (2026-12-09, Windows 11):
@@ -104,8 +105,11 @@ Results (2026-12-09, Windows 11):
 - **Southpaw, CLI** (`driftless.exe mux`): same analysis as on Linux (speed 1001/1000, seven
   segments, credits +17.833 s); three ffmpeg processes and the router through Windows pipes:
   **PASS**, 100 % within 40 ms, median 0.3 ms, p95 5.0 ms.
-- **Southpaw, GUI**: plot shows the four step levels within ±100 ms and the cut-scene gap at 2:00;
-  22 probes (credits, one outlier) lie outside the default view and are counted above the plot.
+- **Southpaw, GUI (redesign, 2026-12-10)**: target + `Southpaw_DE.mp4` + `sp-donor-subs.mkv` from
+  the command line, smoke with `_PLAY` and `_OUT`: both donors analyzed; the spot list leads with
+  the ±7 s cut scene; playback from it keeps the picture within 25 ms of the audio clock
+  (position 7185.98 s, frame 7185.98 s); the mux of both added tracks **PASS**, median 0.3 ms each,
+  interleaving 0.29 s.
 - **The Wild Robot, GUI** (smoke with `_OUT`): analysis, mux and verification in the GUI: **PASS**,
   99 % within 40 ms, median 0.2 ms, p95 0.4 ms (same as the Linux CLI); verify points plotted live.
 

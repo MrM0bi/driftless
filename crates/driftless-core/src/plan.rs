@@ -220,8 +220,24 @@ pub struct DonorOptions {
     pub names: Vec<(Kind, usize, TrackNames)>,
     /// Manual adjustment added to every offset (seconds; positive delays the donor's tracks).
     pub nudge: f64,
+    /// Extra adjustment per analysis segment (seconds, by segment index), on top of `nudge`.
+    /// Ignored with `linear`.
+    pub segment_nudges: Vec<f64>,
     /// One offset for the whole film even when steps were found.
     pub linear: bool,
+}
+
+/// Fixes and clean-ups applied when assembling the output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxTweaks {
+    /// ffmpeg `-max_interleave_delta 0`: wait for every stream instead of flushing after 10 s;
+    /// fixes sparse or late streams (silent audio at stream joins). Applied automatically when
+    /// ffmpeg warns that it forced the interleaving.
+    pub strict_interleave: bool,
+    /// Leave out the target's chapters.
+    pub drop_chapters: bool,
+    /// Leave out the target's attachments (fonts, cover images).
+    pub drop_attachments: bool,
 }
 
 /// Job-level choices. `donors[i]` belongs to the i-th analysis passed to [`Plan::build`]; missing
@@ -246,6 +262,20 @@ pub struct PlanOptions {
     pub muxer: Option<Muxer>,
     /// Whether mkvmerge was found (for the automatic choice).
     pub mkvmerge_available: bool,
+    /// Language/title for kept target tracks (`kind`, target order).
+    pub target_names: Vec<(Kind, usize, TrackNames)>,
+    pub tweaks: MuxTweaks,
+}
+
+/// New language or title of a kept target track.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TargetRename {
+    pub kind: Kind,
+    /// Target order of the track.
+    pub order: usize,
+    /// ISO 639-2/B code.
+    pub language: Option<String>,
+    pub title: Option<String>,
 }
 
 /// An added audio track.
@@ -283,9 +313,12 @@ pub struct DonorPlan {
     /// Target audio track the donor was measured against (verification reference).
     pub target_ref_track: usize,
     pub speed: Speed,
-    /// Offsets already include `nudge`.
+    /// Offsets already include `nudge` and `segment_nudges`.
     pub segments: Vec<PlanSegment>,
     pub nudge: f64,
+    /// Extra nudge per segment (seconds; same length as `segments`).
+    #[serde(default)]
+    pub segment_nudges: Vec<f64>,
     /// Stretches without donor audio (already shifted by the nudge).
     pub gaps: Vec<crate::analyze::Gap>,
     /// Fill the gaps with the target's reference track (else silence).
@@ -308,6 +341,11 @@ pub struct Plan {
     pub default_audio: Option<TrackId>,
     pub muxer: Muxer,
     pub muxer_reason: String,
+    /// Renamed kept target tracks.
+    #[serde(default)]
+    pub target_renames: Vec<TargetRename>,
+    #[serde(default)]
+    pub tweaks: MuxTweaks,
 }
 
 impl DonorPlan {
@@ -463,6 +501,8 @@ impl Plan {
             default_audio,
             muxer,
             muxer_reason,
+            target_renames: target_renames(target, &o.target_names)?,
+            tweaks: o.tweaks.clone(),
         })
     }
 }
@@ -474,6 +514,30 @@ pub fn parse_list(s: &str) -> Option<Option<Vec<usize>>> {
         "none" | "" => Some(Some(vec![])),
         l => l.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<usize>>>().map(Some),
     }
+}
+
+fn target_renames(target: &crate::MediaInfo, names: &[(Kind, usize, TrackNames)]) -> anyhow::Result<Vec<TargetRename>> {
+    let mut v = Vec::new();
+    for (kind, order, n) in names {
+        if n.language.is_none() && n.title.is_none() {
+            continue;
+        }
+        let exists = match kind {
+            Kind::Audio => *order < target.audio.len(),
+            Kind::Subtitle => *order < target.subtitles.len(),
+        };
+        if !exists {
+            anyhow::bail!("target has no {:?} track {order}", kind);
+        }
+        let lang = match &n.language {
+            Some(l) => {
+                Some(language(Some(l), None, &target.path)?.map(|l| l.bib.to_string()).unwrap_or_else(|| "und".into()))
+            }
+            None => None,
+        };
+        v.push(TargetRename { kind: *kind, order: *order, language: lang, title: n.title.clone() });
+    }
+    Ok(v)
 }
 
 /// `None` = all of `n`; else checked and deduplicated, in file order.
@@ -503,6 +567,8 @@ fn language(
 ) -> anyhow::Result<Option<&'static crate::lang::Lang>> {
     use anyhow::Context;
     Ok(match explicit {
+        // Explicitly undetermined: no guessing from tags or the file name.
+        Some(l) if l.trim().eq_ignore_ascii_case("und") => None,
         Some(l) => Some(crate::lang::normalize(l).with_context(|| format!("unknown language {l:?}"))?),
         None => tag.and_then(crate::lang::normalize).or_else(|| crate::lang::guess_from_filename(path)),
     })
@@ -526,8 +592,14 @@ fn donor_plan(
     } else {
         vec![PlanSegment { start: 0.0, offset: a.offset }]
     };
-    for s in segments.iter_mut() {
-        s.offset += dopt.nudge;
+    let mut segment_nudges = vec![0.0; segments.len()];
+    if segments.len() > 1 {
+        for (k, n) in dopt.segment_nudges.iter().enumerate().take(segments.len()) {
+            segment_nudges[k] = *n;
+        }
+    }
+    for (s, extra) in segments.iter_mut().zip(&segment_nudges) {
+        s.offset += dopt.nudge + extra;
     }
     let mut gaps = a.gaps.clone();
     for g in gaps.iter_mut() {
@@ -613,6 +685,7 @@ fn donor_plan(
         speed: a.speed,
         segments,
         nudge: dopt.nudge,
+        segment_nudges,
         gaps,
         fill,
         fill_gain_db: a.fill_gain_db,

@@ -8,8 +8,8 @@
 | 3 | different edits: wide search (scenes cut or added, up to ±5 min), gap filling with original audio, two-pass step location, pruning of false levels | done |
 | 4 | Windows GUI (egui/eframe, single .exe): files by dialog or drop, live offset plot with segments and gaps, options and nudge, confirm, verification view, cancel | done |
 | 5 | several donors into one output with track selection (target audio/subtitles kept, donor audio/subtitles added; subtitles retimed), mkvmerge backend, interleave check, cut scenes placed by the picture, batch mode, release automation | done |
-| 6 | GUI redesign (inspect-everything flow, track selection, built-in video + audio preview) | next |
-| 7 | TUI derived from the new GUI | open |
+| 6 | GUI redesign: steps (sources → analysis → output), per-track ticks for several donors, spots to check, timeline lanes, built-in player (picture + dub/original/alternating, nudge, loop) | done |
+| 7 | TUI derived from the new GUI | next |
 
 ## Merged from the surveyed tools
 

@@ -285,6 +285,7 @@ impl App {
                 subs: vec![],
                 names,
                 nudge: nudge / 1000.0,
+                segment_nudges: vec![],
                 linear: self.linear,
             }],
             codec: Codec::parse(self.codec_name()),

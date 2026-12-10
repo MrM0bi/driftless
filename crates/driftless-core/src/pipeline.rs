@@ -36,6 +36,8 @@ impl Default for MuxOptions {
 #[derive(Clone, Debug, Serialize)]
 pub struct MuxResult {
     pub pass: bool,
+    /// Muxer warnings and the fixes driftless applied.
+    pub mux: mux::MuxReport,
     pub verification: Verification,
     /// Where the file ended up: the output on pass, `*.FAILED.mkv` with `keep_failed`, else none.
     pub file: Option<PathBuf>,
@@ -67,8 +69,9 @@ pub fn mux_and_verify(
         bail!("{} donor probes for {} donors", donors.len(), plan.donors.len());
     }
     let partial = mux::partial_path(&plan.output);
+    let mut report = mux::MuxReport::default();
     let result = (|| -> Result<Verification> {
-        mux::render(tools, plan, target, donors, &partial, progress)?;
+        report = mux::render(tools, plan, target, donors, &partial, progress)?;
         let exp = verify::Expected::from_plan(plan);
         let mut v = verify::verify(tools, &partial, target, &exp, o.threshold_ms, o.cache_dir.as_deref(), progress)?;
         if o.integrity {
@@ -96,7 +99,7 @@ pub fn mux_and_verify(
         remove(&partial);
         None
     };
-    Ok(MuxResult { pass: v.pass, verification: v, file })
+    Ok(MuxResult { pass: v.pass, mux: report, verification: v, file })
 }
 
 fn remove(p: &Path) {

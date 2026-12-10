@@ -1,5 +1,6 @@
 # driftless CI: Woodpecker.
-# PRs and pushes to main: fmt, clippy, tests (Linux) and a Windows type-check (x86_64-pc-windows-gnu)
+# PRs and pushes to main: fmt, clippy, tests (Linux; the GUI's audio output needs libasound2-dev) and
+# a Windows type-check (x86_64-pc-windows-gnu)
 # so the code keeps compiling for Windows. PRs additionally: conventional PR title.
 # Tags v*: the same checks, then release archives (Linux + Windows) attached to a GitHub release
 # (needs the repository secret github_token; docs/implementation-checklist.md, phase 5).
@@ -43,6 +44,7 @@ steps:
     depends_on: [fmt]
     environment: *env
     commands:
+      - apt-get update -qq && apt-get install -y -qq libasound2-dev >/dev/null
       - rustup component add clippy
       - cargo clippy --locked --all-targets --config 'profile.dev.package."*".opt-level=0' -- -D warnings
 
@@ -52,6 +54,7 @@ steps:
     depends_on: [clippy]
     environment: *env
     commands:
+      - apt-get update -qq && apt-get install -y -qq libasound2-dev >/dev/null
       - cargo test --locked --config 'profile.dev.package."*".opt-level=0'
 
   windows:
@@ -76,7 +79,7 @@ steps:
       event: tag
     environment: *env
     commands:
-      - apt-get update -qq && apt-get install -y -qq zip >/dev/null
+      - apt-get update -qq && apt-get install -y -qq zip libasound2-dev >/dev/null
       - curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz | tar -xJ -C /tmp
       - export PATH="/tmp/zig-x86_64-linux-0.14.1:$PATH"
       - rustup target add x86_64-pc-windows-gnu

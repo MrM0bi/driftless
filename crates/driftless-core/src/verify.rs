@@ -58,6 +58,14 @@ pub struct ExpectedAudio {
     pub ref_track: usize,
     pub language: Option<String>,
     pub offset: f64,
+    /// Extra expected offset from a target time on (per-segment nudges): `(start, extra)`.
+    pub extra: Vec<(f64, f64)>,
+}
+
+impl ExpectedAudio {
+    fn extra_at(&self, t: f64) -> f64 {
+        self.extra.iter().rev().find(|e| t >= e.0).map(|e| e.1).unwrap_or(0.0)
+    }
 }
 
 /// What the output should contain.
@@ -82,6 +90,12 @@ impl Expected {
                     ref_track: dp.target_ref_track,
                     language: a.language.clone(),
                     offset: dp.nudge,
+                    extra: dp
+                        .segments
+                        .iter()
+                        .zip(dp.segment_nudges.iter().chain(std::iter::repeat(&0.0)))
+                        .map(|(s, e)| (s.start, *e))
+                        .collect(),
                 });
                 n += 1;
             }
@@ -207,6 +221,8 @@ fn measure(
     let fn_ = detrend(&env_new.data, 250);
     let mut probes = fine_probes(&ft, &fn_, 1.0, -e.offset, &opts, progress);
     for p in probes.iter_mut() {
+        // A per-segment nudge shows up as that segment's residual; it is intended.
+        p.residual += e.extra_at(p.target_time);
         p.segment_residual = p.residual;
         p.inlier = p.confident && p.residual.abs() <= opts.tolerance;
     }
@@ -353,6 +369,21 @@ pub fn integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expects_per_segment_nudges() {
+        let e = ExpectedAudio {
+            label: String::new(),
+            output_track: 1,
+            ref_track: 0,
+            language: None,
+            offset: 0.04,
+            extra: vec![(0.0, 0.0), (100.0, -0.02), (200.0, 0.0)],
+        };
+        assert_eq!(e.extra_at(50.0), 0.0);
+        assert_eq!(e.extra_at(150.0), -0.02);
+        assert_eq!(e.extra_at(250.0), 0.0);
+    }
 
     #[test]
     fn measures_interleave_lag_by_file_position() {
