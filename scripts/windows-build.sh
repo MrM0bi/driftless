@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Build the Windows executables (driftless.exe, driftless-gui.exe) from Linux or WSL without mingw:
 # cargo-zigbuild links with zig against the UCRT, so the .exe files need only system DLLs.
+# The .exe icon is compiled with `zig rc` (crates/*/build.rs).
 # Needs: rustup target add x86_64-pc-windows-gnu; zig on PATH; cargo install --locked cargo-zigbuild.
 #   DRIFTLESS_WIN_OUT  copy the .exe files here too (e.g. /mnt/c/Users/<you>/Tools)
 set -eu

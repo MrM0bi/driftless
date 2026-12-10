@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- driftless: two tyre tracks drawn as level bars that rise and fall in step -->
+  <rect width="100" height="100" rx="23" fill="#15181C"/>
+  <g fill="none" stroke-width="3.6" stroke-linecap="round">
+    <path stroke="#3FB7A6" d="M32.8 82.2L28.3 81.6M36.3 76.4L27.5 74.1M40.1 71.2L28 66.4M40.3 64.5L33.4 60.8M45 60L35.9 53.6M46.8 53.4L42.5 49.5M53.6 51.3L45.4 42M56.9 45.4L52.8 39.5M63.1 43.5L58.2 34.3M67.7 38.4L65.8 33.6M74.4 38.3L72.1 29.5M80.8 39L79 26.1"/>
+    <path stroke="#B39CF2" d="M52.1 86.2L48.3 85.8M55.4 79.9L48 77.7M59.4 74.6L49.7 69.4M61.2 68L56.1 63.8M66.8 64.3L60.9 57M71.2 58.7L68.8 54.4M78.3 58.7L75.3 48.7M84.3 55.2L83.7 49.2"/>
+  </g>
+</svg>

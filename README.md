@@ -1,3 +1,5 @@
+<img src="assets/icon/driftless.svg" width="96" align="right" alt="">
+
 # driftless
 
 Add the dub from one release of a film to a better release of the same film: **in sync, without

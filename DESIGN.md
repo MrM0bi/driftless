@@ -38,6 +38,15 @@ section names inside a panel. Radii 6 (controls) and 8 (cards); cards are flat (
 both with a shadow); no one-sided bars. Icons are drawn (play, pause, skip, check, cross, diamond),
 never font glyphs.
 
+## App icon
+
+`assets/icon/driftless.svg`: two tyre tracks drawn as level-meter bars that rise and fall in step, in
+the donor teal and violet on the ground colour, at the lower right of a rounded square: drift as a
+car skid and as two audio tracks that stay together. At 16 and 24 px the bars blur, so those sizes
+use `driftless-small.svg` (the same arcs as solid strokes). `driftless.ico` (16-256) and the PNGs
+are renders of these two; the .ico becomes the .exe icon (`build.rs`, `zig rc`), the 256 px PNG the
+window icon.
+
 ## Motion
 
 None beyond state: progress bars, spinner while reading tracks, the playhead.
