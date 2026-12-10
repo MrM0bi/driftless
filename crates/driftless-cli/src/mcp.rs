@@ -177,7 +177,7 @@ fn handle(msg: &Value, jobs: &Jobs, next: &mut usize) -> Option<Value> {
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "driftless", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "driftless", "version": driftless_core::VERSION },
                 "instructions": INSTRUCTIONS,
             })
         }
@@ -255,6 +255,7 @@ fn call(name: &str, args: &Value, jobs: &Jobs, next: &mut usize) -> Result<Value
             let m = probe(&tools, &PathBuf::from(str_arg(args, "path")?))?;
             return Ok(serde_json::to_value(m)?);
         }
+        "doctor" => return Ok(serde_json::to_value(driftless_core::tools::check())?),
         "find_media" => {
             let dir = PathBuf::from(str_arg(args, "dir")?);
             let files = driftless_core::batch::media_files(&dir).with_context(|| dir.display().to_string())?;
@@ -388,6 +389,15 @@ fn tool_list() -> Value {
     let files = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": d });
     let job = json!({ "type": "object", "properties": { "job_id": { "type": "string" } }, "required": ["job_id"] });
     json!([
+        {
+            "name": "doctor",
+            "title": "Check the installation",
+            "description": "Whether ffmpeg, ffprobe (required; with the encoders and filters driftless uses) and \
+                the optional tools (mkvmerge, xdg-open) are found: per entry name, ok, required, detail and a \
+                download url when missing. Call it when a job fails to start.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
+        },
         {
             "name": "find_media",
             "title": "Find media files",

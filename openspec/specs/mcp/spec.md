@@ -19,7 +19,7 @@ else SHALL be written to stdout. When stdin ends, running jobs SHALL be cancelle
 
 ### Requirement: Tools are the CLI's commands
 
-`find_media` and `probe` SHALL answer directly. `analyze`, `mux`, `verify` and `batch` SHALL map their
+`doctor`, `find_media` and `probe` SHALL answer directly (`doctor`: the installation check). `analyze`, `mux`, `verify` and `batch` SHALL map their
 arguments to the CLI's command line (`options` keys are flags without dashes; true = switch, lists =
 repeated flags), parse it with the CLI's parser and fail as a tool error, without a job, when it does
 not parse. Otherwise they SHALL start a job running the same command in-process and return its id.

@@ -40,8 +40,19 @@ and apply; `openspec/changes/` is gitignored, `openspec/specs/` is the committed
 Conventional-commit PR titles (`feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`);
 squash merge.
 
-A release is a tag on `main` matching the workspace version: bump `version` in `Cargo.toml`, merge,
-then `git tag v0.2.0 && git push origin v0.2.0`. Woodpecker runs the checks, builds
-`driftless-<tag>-windows-x86_64.zip` and `driftless-<tag>-linux-x86_64.tar.gz`
-(`scripts/release-build.sh`) and attaches them to a GitHub release with generated notes
-(`scripts/release-publish.sh`, repository secret `github_token` with contents: write).
+**Version:** `YYYY-MM.N`, derived from git at build time (`crates/driftless-core/build.rs`): the
+commit's month (UTC) and its number among that month's commits on main (each squash merge counts
+one). Nothing is bumped or committed for it; `driftless --version` and the GUI's title show it.
+`DRIFTLESS_VERSION` overrides it.
+
+**A release** marks one version, and only on the user's explicit request: tag the merge commit with
+its version, `git tag v2026-12.4 <commit> && git push origin v2026-12.4` (the build refuses a tag
+that is not that commit's version). Only then does Woodpecker build the CLI and the GUI for Linux and
+Windows (`scripts/release-build.sh`): `driftless-<version>-windows-x86_64.zip` (with ffmpeg and
+ffprobe in `ffmpeg/`: a pinned, checksummed LGPL build from FFmpeg-Builds, plus its license) and
+`driftless-<version>-linux-x86_64.tar.gz`, fetch the bundled ffmpeg's source and build scripts as two
+more assets (LGPL: the source ships with the
+binaries) and attaches everything to a GitHub release with generated notes
+(`scripts/release-publish.sh`, repository secret `github_token` with contents: write). To update
+ffmpeg, replace the pinned values in `scripts/release-build.sh` with a newer month-end autobuild and
+check `driftless doctor` with it on Windows.

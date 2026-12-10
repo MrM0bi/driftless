@@ -29,6 +29,17 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
                 .stroke(Stroke::new(1.0_f32, theme::LINE)),
         )
         .show(ctx, |ui| header(ui, app));
+    if app.notices().next().is_some() {
+        let required = app.notices().any(|c| c.required);
+        egui::TopBottomPanel::top("notices")
+            .frame(
+                egui::Frame::new()
+                    .fill(if required { theme::BAD_BG } else { theme::WARN_BG })
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .stroke(Stroke::new(1.0_f32, theme::LINE)),
+            )
+            .show(ctx, |ui| notices(ui, app));
+    }
     if app.show_log {
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
@@ -755,6 +766,33 @@ fn segmented(
             }
         }
     });
+}
+
+/// Missing tools from the installation check, one line each with where to get it; optional ones
+/// can be hidden for good.
+fn notices(ui: &mut egui::Ui, app: &mut App) {
+    let mut hide = None;
+    for c in app.notices() {
+        ui.horizontal_wrapped(|ui| {
+            let (word, col, text) = if c.required {
+                ("Missing", theme::BAD, theme::BAD)
+            } else {
+                ("Optional", theme::WARN, theme::WARN_TEXT)
+            };
+            ui.label(RichText::new(word).strong().color(col));
+            ui.label(RichText::new(&c.name).strong().color(theme::TEXT));
+            ui.label(RichText::new(&c.detail).color(text));
+            if let Some(u) = &c.url {
+                ui.hyperlink_to("Get it", u).on_hover_text(u);
+            }
+            if !c.required && ui.small_button("Hide").on_hover_text("Don't show this again").clicked() {
+                hide = Some(c.name.clone());
+            }
+        });
+    }
+    if let Some(n) = hide {
+        app.hide_check(&n);
+    }
 }
 
 fn log(ui: &mut egui::Ui, app: &App) {

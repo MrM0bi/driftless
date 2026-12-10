@@ -3,11 +3,13 @@ resolver = "3"
 members = ["crates/driftless-core", "crates/driftless-cli", "crates/driftless-gui"]
 
 [workspace.package]
+# Cargo needs a semver here; the real version is YYYY-MM.N from git (crates/driftless-core/build.rs).
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
 repository = "https://github.com/MrM0bi/driftless"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 anyhow = "1"

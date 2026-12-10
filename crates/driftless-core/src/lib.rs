@@ -4,6 +4,9 @@
 //!
 //! External tools (ffmpeg, ffprobe) run as subprocesses; nothing links against ffmpeg.
 
+/// The version, `YYYY-MM.N` (month and number of the commit within it; see build.rs).
+pub const VERSION: &str = env!("DRIFTLESS_VERSION");
+
 pub mod analyze;
 pub mod batch;
 pub mod decode;

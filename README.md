@@ -54,23 +54,39 @@ All options: [docs/cli.md](docs/cli.md) or `driftless --help`.
 
 ## Requirements
 
-- `ffmpeg` and `ffprobe` on `PATH` or next to the executable (`DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE`
-  override). They run as subprocesses; nothing links against ffmpeg.
-- Optional: `mkvmerge` (MKVToolNix) muxes Matroska targets when installed (PATH, next to the
-  executable, MKVToolNix's default Windows folder, or `DRIFTLESS_MKVMERGE`).
-- Rust 1.85+ to build: `cargo build --release` → `target/release/driftless` and `driftless-gui`
-  (on Linux the GUI's audio output needs `libasound2-dev`).
-  Windows executables from Linux: `scripts/windows-build.sh` (cargo-zigbuild, no mingw needed).
+`driftless doctor` checks all of this and prints where to get what is missing; the GUI and the TUI
+show the same as notices when they start.
 
-Linux and Windows are both supported targets (CI tests on Linux and type-checks the Windows target).
-The GUI runs on Linux too (X11 or Wayland; file dialogs through the XDG desktop portal, paths can also
-be typed or dropped; audio through ALSA, which PipeWire and PulseAudio provide). macOS is planned.
+| What | Needed for | Windows release | Linux | Get it |
+|------|------------|-----------------|-------|--------|
+| `ffmpeg`, `ffprobe` | everything | **included** (`ffmpeg/` folder) | distribution package (`ffmpeg`) | [ffmpeg.org](https://ffmpeg.org/download.html) |
+| `mkvmerge` (MKVToolNix) | optional: muxes Matroska targets (else ffmpeg does) | install MKVToolNix | `mkvtoolnix` package | [mkvtoolnix.download](https://mkvtoolnix.download/downloads.html) |
+| ALSA (`libasound.so.2`) | GUI (player audio; PipeWire and PulseAudio provide it) | - | `libasound2` | distribution package |
+| XDG desktop portal with a backend | GUI file dialogs (paths can also be typed or dropped) | - | `xdg-desktop-portal` + `-gtk`, `-kde` or `-gnome` | [xdg-desktop-portal](https://flatpak.github.io/xdg-desktop-portal/) |
+| `xdg-open` | GUI and TUI "show in folder" | - | `xdg-utils` | [xdg-utils](https://www.freedesktop.org/wiki/Software/xdg-utils/) |
+
+ffmpeg, ffprobe and mkvmerge run as subprocesses (nothing links against them). Lookup: the
+`DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` / `DRIFTLESS_MKVMERGE` variables, then next to the
+executable or in its `ffmpeg` folder, then PATH (mkvmerge also in MKVToolNix's Windows folder). The
+GUI needs OpenGL and X11 or Wayland on Linux; on Windows it needs only system DLLs. macOS is planned.
+
+Building: Rust 1.85+, `cargo build --release` → `target/release/driftless` and `driftless-gui` (on
+Linux the GUI's audio output needs `libasound2-dev`). Windows executables from Linux:
+`scripts/windows-build.sh` (cargo-zigbuild, no mingw needed). CI tests on Linux and type-checks the
+Windows target.
 
 ## Status
 
 Phases 1-6 are done: core and CLI, TUI, cut and added scenes with gap filling, the Windows GUI, and
 several donors with track selection, retimed subtitles, mkvmerge, picture-placed cut scenes and batch
-mode, and the redesigned GUI with a built-in player ([docs/testing.md](docs/testing.md) has the results). Releases: tags `v*` build Windows and
-Linux archives. The best ideas of the tools surveyed before
+mode, and the redesigned GUI with a built-in player ([docs/testing.md](docs/testing.md) has the results). Versions are `YYYY-MM.N` (from git); a tagged version
+becomes a GitHub release with the CLI and the GUI for Windows (with ffmpeg) and Linux. The best ideas of the tools surveyed before
 starting (dubmux, remuxy, EternalDub, avsync) are merged in; they and the open ideas are listed in
 [docs/roadmap.md](docs/roadmap.md).
+
+## License
+
+driftless is free software under the [GNU General Public License, version 3](LICENSE) or later.
+The Windows release includes FFmpeg (LGPL 3, unchanged builds from
+[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds)); its license and source travel with
+it (`ffmpeg/README.txt`, and the source archives attached to each release).

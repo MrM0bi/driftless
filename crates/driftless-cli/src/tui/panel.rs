@@ -47,6 +47,8 @@ pub enum Item {
     OutDir,
     /// Batch mode: a row of the queue (Enter chooses its donor files).
     Pair(usize),
+    /// Hide an optional installation notice (by check name).
+    HideNotice(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -449,6 +451,7 @@ fn progress_card(p: &mut P, app: &App) {
 
 pub fn build(app: &App, w: u16) -> Vec<Row> {
     let mut p = P { rows: vec![], w };
+    notices(&mut p, app);
     if app.s.mode == Mode::Batch {
         batch(&mut p, app);
         return p.rows;
@@ -638,6 +641,29 @@ pub fn batch_codec(s: &Session) -> &'static str {
     match s.codec_name() {
         "copy" => "auto",
         c => c,
+    }
+}
+
+/// Missing tools from the installation check, one card each with where to get it: required ones
+/// in red, optional ones in amber with "hide" (remembered).
+fn notices(p: &mut P, app: &App) {
+    for c in app.s.notices() {
+        let (border, text, title) = if c.required {
+            (theme::BAD, theme::BAD, "MISSING ")
+        } else {
+            (theme::WARN, theme::WARN_TEXT, "OPTIONAL ")
+        };
+        p.card_top(vec![seg(title, bold(border)), seg(c.name.clone(), bold(theme::TEXT))], vec![], border, None);
+        p.card_text(&c.detail, fg(text), border);
+        if let Some(u) = &c.url {
+            p.card_text(&format!("Get it: {u}"), fg(theme::ACCENT), border);
+        }
+        if !c.required {
+            let hide = vec![seg("Hide this notice", fg(theme::MUTED))];
+            p.card_row(hide, vec![], Some(Item::HideNotice(c.name.clone())), border);
+        }
+        p.card_bottom(border);
+        p.blank();
     }
 }
 

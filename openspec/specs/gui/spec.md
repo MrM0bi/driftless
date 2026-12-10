@@ -12,7 +12,8 @@ XDG desktop portal). macOS later.
 
 `driftless-gui.exe` SHALL need only system DLLs, open no console window (also not for the ffmpeg
 subprocesses), and find ffmpeg/ffprobe through `DRIFTLESS_FFMPEG`/`DRIFTLESS_FFPROBE`, next to the
-executable, then on PATH. Missing tools SHALL be reported with what to do.
+executable or in its `ffmpeg` folder, then on PATH. Missing tools SHALL be reported with what to do
+(see install-check).
 
 #### Scenario: ffmpeg next to the exe
 - **WHEN** ffmpeg.exe and ffprobe.exe sit next to driftless-gui.exe

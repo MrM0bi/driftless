@@ -1,6 +1,8 @@
-//! Locating and running the external tools (ffmpeg, ffprobe; mkvmerge when installed).
+//! Locating and running the external tools (ffmpeg, ffprobe; mkvmerge when installed), and
+//! checking that everything driftless needs is there (`check`).
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -83,25 +85,171 @@ fn mkvtoolnix_default() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Where to get ffmpeg and ffprobe.
+pub const FFMPEG_URL: &str = "https://ffmpeg.org/download.html";
+/// Where to get mkvmerge.
+pub const MKVTOOLNIX_URL: &str = "https://mkvtoolnix.download/downloads.html";
+/// Where to get `xdg-open` (Linux "show in folder").
+pub const XDG_UTILS_URL: &str = "https://www.freedesktop.org/wiki/Software/xdg-utils/";
+/// The XDG desktop portal (Linux file dialogs).
+pub const PORTAL_URL: &str = "https://flatpak.github.io/xdg-desktop-portal/";
+
 fn find(name: &str, env: &str) -> Result<PathBuf> {
     if let Some(p) = std::env::var_os(env) {
         return Ok(PathBuf::from(p));
     }
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    // Next to our own executable first: a portable bundle should use its own copy.
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(p) = me.parent().map(|d| d.join(&exe)).filter(|p| p.is_file()) {
+    // Next to our own executable first (or in its `ffmpeg` folder, as the Windows release ships
+    // it): a portable bundle should use its own copy.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|me| me.parent().map(Path::to_path_buf)) {
+        if let Some(p) = [dir.join(&exe), dir.join("ffmpeg").join(&exe)].into_iter().find(|p| p.is_file()) {
             return Ok(p);
         }
     }
+    if let Some(p) = on_path(&exe) {
+        return Ok(p);
+    }
+    let url = if name == "mkvmerge" { MKVTOOLNIX_URL } else { FFMPEG_URL };
+    bail!("{name} not found next to driftless or on PATH (get it from {url}, or set {env} to its full path)")
+}
+
+fn on_path(exe: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&paths) {
-        let p = dir.join(&exe);
-        if p.is_file() {
-            return Ok(p);
+    std::env::split_paths(&paths).map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// One line of the installation check: a tool or system piece, found or not.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Check {
+    /// What was checked ("ffmpeg", "mkvmerge", "file dialogs", ...).
+    pub name: String,
+    pub ok: bool,
+    /// Without it driftless cannot analyze or mux at all; otherwise only a feature is missing.
+    pub required: bool,
+    /// Found: where (and which version). Missing: what does not work without it.
+    pub detail: String,
+    /// Where to get it; set for missing pieces.
+    pub url: Option<String>,
+}
+
+impl Check {
+    pub fn found(name: &str, required: bool, detail: impl Into<String>) -> Self {
+        Check { name: name.into(), ok: true, required, detail: detail.into(), url: None }
+    }
+
+    pub fn missing(name: &str, required: bool, detail: impl Into<String>, url: Option<&str>) -> Self {
+        Check { name: name.into(), ok: false, required, detail: detail.into(), url: url.map(Into::into) }
+    }
+
+    /// One line for logs and terminals: `ffmpeg: not found ... (get it: URL)`.
+    pub fn line(&self) -> String {
+        match &self.url {
+            Some(u) if !self.ok => format!("{}: {} (get it: {u})", self.name, self.detail),
+            _ => format!("{}: {}", self.name, self.detail),
         }
     }
-    bail!("{name} not found on PATH (set {env} to its full path)")
+}
+
+/// Encoders driftless can render with: FLAC (the default) is required, the rest only for `--codec`.
+const ENCODERS: &[&str] = &["flac", "aac", "ac3", "eac3", "libopus"];
+
+/// Check the external tools: ffmpeg and ffprobe (with the encoders and the `setts` bitstream
+/// filter driftless uses), mkvmerge, and on Linux `xdg-open`. Runs ffmpeg twice (fast). Front ends
+/// add their own system checks (the GUI: file dialogs, audio output).
+pub fn check() -> Vec<Check> {
+    let mut v = Vec::new();
+    match find("ffmpeg", "DRIFTLESS_FFMPEG") {
+        Ok(p) => {
+            let t = Tools { ffmpeg: p.clone(), ffprobe: PathBuf::new(), mkvmerge: None };
+            let version = run_capture(t.ffmpeg().arg("-version"))
+                .map(|o| String::from_utf8_lossy(&o).lines().next().unwrap_or_default().to_string());
+            match version {
+                Ok(ver) => {
+                    let ver = ver.split_whitespace().nth(2).map(|s| format!(" (version {s})")).unwrap_or_default();
+                    v.push(Check::found("ffmpeg", true, format!("{}{ver}", p.display())));
+                    v.extend(ffmpeg_features(&t));
+                }
+                Err(e) => v.push(Check::missing(
+                    "ffmpeg",
+                    true,
+                    format!("{} does not run: {e:#}", p.display()),
+                    Some(FFMPEG_URL),
+                )),
+            }
+        }
+        Err(_) => v.push(Check::missing(
+            "ffmpeg",
+            true,
+            "not found next to driftless or on PATH; nothing works without it",
+            Some(FFMPEG_URL),
+        )),
+    }
+    v.push(match find("ffprobe", "DRIFTLESS_FFPROBE") {
+        Ok(p) => Check::found("ffprobe", true, p.display().to_string()),
+        Err(_) => Check::missing(
+            "ffprobe",
+            true,
+            "not found next to driftless or on PATH; nothing works without it (it comes with ffmpeg)",
+            Some(FFMPEG_URL),
+        ),
+    });
+    v.push(match find("mkvmerge", "DRIFTLESS_MKVMERGE").ok().or_else(mkvtoolnix_default) {
+        Some(p) => Check::found("mkvmerge", false, p.display().to_string()),
+        None => Check::missing(
+            "mkvmerge",
+            false,
+            "not found: Matroska outputs are muxed by ffmpeg instead",
+            Some(MKVTOOLNIX_URL),
+        ),
+    });
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        v.push(match on_path("xdg-open") {
+            Some(p) => Check::found("xdg-open", false, p.display().to_string()),
+            None => {
+                Check::missing("xdg-open", false, "not found: \"show in folder\" does nothing", Some(XDG_UTILS_URL))
+            }
+        });
+    }
+    v
+}
+
+/// The encoders and the `setts` bitstream filter in this ffmpeg build.
+fn ffmpeg_features(t: &Tools) -> Vec<Check> {
+    let mut v = Vec::new();
+    let encoders = run_capture(t.ffmpeg().arg("-encoders")).map(|o| parse_encoders(&String::from_utf8_lossy(&o)));
+    let encoders = encoders.unwrap_or_default();
+    let missing: Vec<&str> = ENCODERS.iter().copied().filter(|e| !encoders.iter().any(|x| x == e)).collect();
+    if missing.contains(&"flac") {
+        v.push(Check::missing(
+            "ffmpeg encoders",
+            true,
+            "this ffmpeg has no FLAC encoder: retimed dubs cannot be rendered",
+            Some(FFMPEG_URL),
+        ));
+    } else if !missing.is_empty() {
+        let detail = format!("missing {}: only needed for `--codec` with them", missing.join(", "));
+        v.push(Check::missing("ffmpeg encoders", false, detail, Some(FFMPEG_URL)));
+    }
+    let bsfs =
+        run_capture(t.ffmpeg().arg("-bsfs")).map(|o| String::from_utf8_lossy(&o).lines().any(|l| l.trim() == "setts"));
+    if !bsfs.unwrap_or(false) {
+        let detail = "this ffmpeg has no `setts` filter (needs ffmpeg 4.4 or newer): donor subtitles cannot be retimed";
+        v.push(Check::missing("ffmpeg setts", false, detail, Some(FFMPEG_URL)));
+    }
+    v
+}
+
+/// Encoder names from `ffmpeg -encoders` (` A....D flac   FLAC (Free Lossless Audio Codec)`).
+fn parse_encoders(out: &str) -> Vec<String> {
+    out.lines()
+        .skip_while(|l| !l.trim_start().starts_with("------"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            w.next().filter(|f| f.len() == 6)?;
+            w.next().map(str::to_string)
+        })
+        .collect()
 }
 
 /// Run a command to completion and return stdout; stderr goes into the error on failure.
@@ -121,4 +269,22 @@ pub fn run_capture(cmd: &mut Command) -> Result<Vec<u8>> {
         );
     }
     Ok(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoders_parsed_after_the_legend() {
+        let out = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V....D a64multi   Multicolor charset\n A....D flac                 FLAC (Free Lossless Audio Codec)\n A....D libopus              libopus Opus (codec opus)\n";
+        assert_eq!(parse_encoders(out), ["a64multi", "flac", "libopus"]);
+    }
+
+    #[test]
+    fn missing_line_carries_the_link() {
+        let c = Check::missing("mkvmerge", false, "not found", Some(MKVTOOLNIX_URL));
+        assert_eq!(c.line(), format!("mkvmerge: not found (get it: {MKVTOOLNIX_URL})"));
+        assert_eq!(Check::found("ffprobe", true, "/usr/bin/ffprobe").line(), "ffprobe: /usr/bin/ffprobe");
+    }
 }

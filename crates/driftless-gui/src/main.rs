@@ -8,6 +8,7 @@ mod lanes;
 mod player;
 mod smoke;
 mod steps;
+mod system;
 mod theme;
 mod timeline;
 mod ui;
@@ -23,7 +24,7 @@ fn main() -> eframe::Result {
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("driftless")
+            .with_title(format!("driftless {}", driftless_core::VERSION))
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1100.0, 680.0])
             .with_drag_and_drop(true)

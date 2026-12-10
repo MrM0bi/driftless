@@ -5,6 +5,7 @@ driftless TARGET DONOR... [options] # mux (same as `driftless mux`, every mux op
 driftless [FILE]                   # terminal UI (same as `driftless tui`)
 driftless tui     [TARGET] [DONOR...]
 driftless mcp                      # MCP server on stdin/stdout for AI agents (docs/agents.md)
+driftless doctor  [--json]         # is everything installed? where to get what is missing
 driftless analyze TARGET DONOR... [analysis] [tracks] [--json]
 driftless mux     TARGET DONOR... [analysis] [tracks] [--threshold-ms 40] [--keep-failed] [--force]
                                   [--integrity] [--report FILE]
@@ -88,6 +89,18 @@ that would be added, or if the output exists (without `--force`); else analyze, 
 target). `--dry-run` only prints the pairing and what would be done. Ends with a summary table; exit
 code 2 if any pair failed verification, 1 if any errored. `--report FILE` writes the table as JSON.
 
+## doctor
+
+Checks what driftless needs and prints one line per item: `ok`, `MISSING` (required) or `optional`,
+with where it was found or what does not work without it, and a download link for what is missing.
+Checked: ffmpeg (found, runs, has the FLAC encoder and the `setts` filter; AAC, AC3, E-AC3 and libopus
+encoders only matter for `--codec`), ffprobe, mkvmerge (optional), on Linux `xdg-open` (optional,
+"show in folder"). Lookup for the tools: `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` /
+`DRIFTLESS_MKVMERGE`, next to the executable or in its `ffmpeg` folder, then PATH. `--json` prints the
+list (`name`, `ok`, `required`, `detail`, `url`). Exit code 1 when something required is missing. The
+GUI and the TUI run the same check at start and show what is missing as notices (the GUI adds the
+audio output device and, on Linux, the file-dialog portal); optional notices can be hidden for good.
+
 ## tui
 
 The GUI's flow in a terminal (at least 100×28, true colour): the step strip on top (Sources →
@@ -134,7 +147,7 @@ Moving the cursor onto a nudge row points the strip at that donor or segment.
 | Code | Meaning |
 |------|---------|
 | 0 | success (mux/verify: verification passed) |
-| 1 | error (missing tool, unreadable file, no match found, ...) |
+| 1 | error (missing tool, unreadable file, no match found, ...); `doctor`: something required is missing |
 | 2 | verification failed |
 | 130 | cancelled |
 
