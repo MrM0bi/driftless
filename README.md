@@ -4,7 +4,7 @@ Add the dub from one release of a film to a better release of the same film: **i
 re-encoding the video, verified automatically.**
 
 ```
-driftless mux Movie.2160p.mkv Movie_DE.mp4
+driftless Movie.2160p.mkv Movie_DE.mp4      # = driftless mux ...
 ```
 
 driftless measures how the donor's audio lines up with the target's, including frame-rate speed
@@ -38,6 +38,7 @@ the output's default track and *Mux + verify*.
 
 ```
 driftless                                 # terminal UI: the GUI's steps and timeline, keys and mouse
+driftless TARGET DONOR [mux options]      # mux + verify in one go (same as `driftless mux`)
 driftless analyze TARGET DONOR            # read-only: candidates, offset curve, segments, plan
 driftless analyze TARGET DONOR --json     # the same, machine-readable
 driftless mux TARGET DONOR [-o OUT.mkv] [--lang de] [--codec auto] [--default] [--report report.json]

@@ -8,7 +8,7 @@ over the same shared session (`driftless_core::session`), usable by keyboard and
 
 ### Requirement: GUI layout in a terminal
 
-`driftless` without a subcommand (or `driftless tui [TARGET] [DONOR...]`) SHALL start the TUI. It
+`driftless` with one file or none (or `driftless tui [TARGET] [DONOR...]`) SHALL start the TUI. It
 SHALL show the step strip (Sources → Analysis → Output and verify) with the job's progress or the
 status on the right, the current step's panel on the left, a playhead strip where the GUI has its
 player, and the timeline below it: a ruler with the spots to check, the target's audio level, one

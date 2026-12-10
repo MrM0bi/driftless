@@ -17,6 +17,16 @@ added subtitles after the kept subtitles, each with language (ISO 639-2/B) and t
 - **WHEN** `driftless mux TARGET DONOR` succeeds
 - **THEN** the output is Matroska with the target's video stream unchanged and one more audio track
 
+### Requirement: One command
+
+`driftless TARGET DONOR... [options]` (files and no subcommand) SHALL do what `driftless mux` does,
+with every mux option; with one file or none the TUI SHALL start. The top-level help SHALL show
+examples.
+
+#### Scenario: Files without a subcommand
+- **WHEN** the user runs `driftless film.mkv de.mp4 --codec eac3`
+- **THEN** it analyzes, muxes with E-AC3 and verifies, exactly like `driftless mux film.mkv de.mp4 --codec eac3`
+
 ### Requirement: Several donors, chosen tracks, one output
 
 Any number of donors SHALL be analyzed against the target separately and contribute to one output.

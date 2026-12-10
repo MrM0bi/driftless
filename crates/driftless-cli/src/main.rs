@@ -17,13 +17,28 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const EXAMPLES: &str = "\
+Examples:
+  driftless film.mkv film.de.mp4                       add the German dub (output: film.ger.mkv next to it)
+  driftless film.mkv de.mp4 fr.mkv -o film.multi.mkv   two donors into one file
+  driftless film.mkv de.mp4 --codec eac3 --default     smaller E-AC3 track, played by default
+  driftless film.mkv de.mp4 --add D1:a0 --add D1:s2    exactly these donor tracks (audio 0, subtitles 2)
+  driftless analyze film.mkv de.mp4                    measure only, write nothing
+  driftless batch Movies/ Movies-DE/ --dry-run         pair whole folders, show what would happen
+  driftless                                            terminal UI
+
+`driftless mux --help` lists every mux option.";
+
 #[derive(Parser)]
 #[command(
     name = "driftless",
     version,
     about = "Add a dub from another release to a video, in sync, without re-encoding the video",
     long_about = "Add a dub from another release to a video, in sync, without re-encoding the video.\n\n\
-                  Without a subcommand the terminal UI starts."
+                  With files and no subcommand it muxes (`driftless TARGET DONOR...` = `driftless mux ...`, \
+                  every mux option works); with one file or none the terminal UI starts.",
+    override_usage = "driftless [OPTIONS] TARGET DONOR... [MUX OPTIONS]\n       driftless [OPTIONS] [COMMAND]",
+    after_help = EXAMPLES
 )]
 struct Cli {
     #[command(subcommand)]
@@ -96,7 +111,7 @@ enum Cmd {
         #[command(flatten)]
         out: OutputOpts,
     },
-    /// Interactive terminal UI (the default without a subcommand).
+    /// Interactive terminal UI (the default with one file or none).
     Tui {
         /// The release whose video is kept, then one or more donors.
         files: Vec<PathBuf>,
@@ -300,8 +315,22 @@ impl Term {
 
 static TERM: std::sync::OnceLock<Term> = std::sync::OnceLock::new();
 
+/// `driftless TARGET DONOR... [options]` means `driftless mux ...`; a single file opens the TUI with it.
+fn with_default_command(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "tui", "help"];
+    let first = args.iter().skip(1).position(|a| !matches!(a.to_str(), Some("-q" | "--quiet"))).map(|k| k + 1);
+    let Some(k) = first else { return args };
+    let a = args[k].to_string_lossy();
+    if a.starts_with('-') || COMMANDS.contains(&a.as_ref()) {
+        return args;
+    }
+    let cmd = if args.len() == k + 1 { "tui" } else { "mux" };
+    args.insert(k, cmd.into());
+    args
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(with_default_command(std::env::args_os().collect()));
     let cmd = cli.cmd.unwrap_or(Cmd::Tui { files: vec![] });
     if let Cmd::Tui { files } = cmd {
         if let Err(e) = tui::run(files) {
@@ -727,4 +756,31 @@ fn batch(
         std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
     }
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(a: &[&str]) -> Vec<String> {
+        with_default_command(a.iter().map(|s| (*s).into()).collect())
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn files_without_a_command_mux() {
+        assert_eq!(expand(&["dl", "t.mkv", "d.mp4"]), ["dl", "mux", "t.mkv", "d.mp4"]);
+        assert_eq!(
+            expand(&["dl", "-q", "t.mkv", "d.mp4", "-o", "x.mkv"]),
+            ["dl", "-q", "mux", "t.mkv", "d.mp4", "-o", "x.mkv"]
+        );
+        assert_eq!(expand(&["dl", "t.mkv"]), ["dl", "tui", "t.mkv"]);
+        assert_eq!(expand(&["dl"]), ["dl"]);
+        assert_eq!(expand(&["dl", "analyze", "t.mkv", "d.mp4"]), ["dl", "analyze", "t.mkv", "d.mp4"]);
+        assert_eq!(expand(&["dl", "--help"]), ["dl", "--help"]);
+        let cli = Cli::try_parse_from(expand(&["dl", "t.mkv", "d.mp4", "--codec", "eac3"])).unwrap();
+        assert!(matches!(cli.cmd, Some(Cmd::Mux { .. })));
+    }
 }
