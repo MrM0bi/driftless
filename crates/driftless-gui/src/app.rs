@@ -52,7 +52,9 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         crate::theme::apply(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, STORAGE_KEY)).unwrap_or_default();
-        Self::with(cc.egui_ctx.clone(), settings, files)
+        let app = Self::with(cc.egui_ctx.clone(), settings, files);
+        app.s.run_checks(crate::system::checks);
+        app
     }
 
     pub fn with(ctx: egui::Context, settings: Settings, files: Vec<PathBuf>) -> Self {

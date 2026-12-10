@@ -26,8 +26,10 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
 ```
 
 - ffmpeg/ffprobe (and optional mkvmerge) are **subprocesses only** (no linking; keeps Windows builds
-  trivial). Lookup: `DRIFTLESS_FFMPEG` / `_FFPROBE` / `_MKVMERGE`, next to the executable, then PATH
-  (mkvmerge also MKVToolNix's Windows folder). Build commands via `Tools::ffmpeg()` / `ffprobe()` /
+  trivial; the Windows release bundles an LGPL ffmpeg in `ffmpeg/`). Lookup: `DRIFTLESS_FFMPEG` /
+  `_FFPROBE` / `_MKVMERGE`, next to the executable or in its `ffmpeg` folder, then PATH (mkvmerge also
+  MKVToolNix's Windows folder). `tools::check` (`driftless doctor`, notices in GUI/TUI) says what is
+  missing, with download links; a new external dependency gets a check there. Build commands via `Tools::ffmpeg()` / `ffprobe()` /
   `tools::command` (no console window flashes under the Windows GUI).
 - The core is UI-agnostic: progress (stages, fractions, live probes) and cancellation go through the
   `Progress` trait; every result type is `Serialize` (the CLI's `--json` and `--report` are the machine
@@ -67,6 +69,7 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
 cargo build                    # dev build (dependencies at opt-level 3, analysis stays fast)
 cargo test                     # unit tests
 cargo clippy --all-targets -- -D warnings && cargo fmt --check
+cargo run -p driftless-cli -- doctor                    # what is installed, links for what is missing
 cargo run -p driftless-cli -- analyze TARGET DONOR      # read-only
 cargo test -p driftless-cli --test media -- --ignored   # real-media regression (skips if absent)
 scripts/media-test.sh          # full mux + verify on both test sets
@@ -77,9 +80,11 @@ The GUI's player uses cpal (ALSA on Linux): Linux builds need `libasound2-dev` (
 an `alsa.pc` for the installed `libasound.so.2`). GUI visual decisions: `DESIGN.md`; product context:
 `PRODUCT.md`.
 
-CI (Woodpecker, `.woodpecker.yaml`): fmt, clippy, tests on Linux, a Windows type-check (clippy for
-`x86_64-pc-windows-gnu`) and the conventional PR title. Steps run one after another; parallel steps
-sharing `CARGO_HOME` stalled for an hour.
+CI (Woodpecker, `.woodpecker.yaml`): fmt, then one `check` step (clippy, tests, Windows clippy for
+`x86_64-pc-windows-gnu`, sequential in one container; skipped for docs-only PRs), the conventional PR
+title; release tags also build and publish the archives. Cargo work stays in one step: parallel steps
+sharing `CARGO_HOME` stalled for an hour. Images, zig and cargo-zigbuild are pinned (digest, sha256,
+version).
 
 ## Where detail lives
 

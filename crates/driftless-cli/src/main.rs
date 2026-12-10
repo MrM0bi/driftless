@@ -33,7 +33,7 @@ Examples:
 #[derive(Parser)]
 #[command(
     name = "driftless",
-    version,
+    version = driftless_core::VERSION,
     about = "Add a dub from another release to a video, in sync, without re-encoding the video",
     long_about = "Add a dub from another release to a video, in sync, without re-encoding the video.\n\n\
                   With files and no subcommand it muxes (`driftless TARGET DONOR...` = `driftless mux ...`, \
@@ -111,6 +111,12 @@ enum Cmd {
         track: TrackOpts,
         #[command(flatten)]
         out: OutputOpts,
+    },
+    /// Check that ffmpeg, ffprobe and the optional tools are installed, with download links for
+    /// what is missing. Exit code 1 when something required is missing.
+    Doctor {
+        #[arg(long)]
+        json: bool,
     },
     /// Model Context Protocol server on stdin/stdout, so AI agents can probe, analyze, mux and verify
     /// (`claude mcp add driftless -- driftless mcp`; docs/agents.md).
@@ -343,7 +349,7 @@ impl Out for Term {
 
 /// `driftless TARGET DONOR... [options]` means `driftless mux ...`; a single file opens the TUI with it.
 fn with_default_command(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "mcp", "tui", "help"];
+    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "doctor", "mcp", "tui", "help"];
     let first = args.iter().skip(1).position(|a| !matches!(a.to_str(), Some("-q" | "--quiet"))).map(|k| k + 1);
     let Some(k) = first else { return args };
     let a = args[k].to_string_lossy();
@@ -572,6 +578,22 @@ fn print_analyses(term: &dyn Out, donors: &[(Analysis, MediaInfo)]) {
 }
 
 pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
+    if let Cmd::Doctor { json } = cmd {
+        let checks = driftless_core::tools::check();
+        if json {
+            term.line(&serde_json::to_string_pretty(&checks)?);
+        } else {
+            for c in &checks {
+                let mark = match (c.ok, c.required) {
+                    (true, _) => "ok      ",
+                    (false, true) => "MISSING ",
+                    (false, false) => "optional",
+                };
+                term.line(&format!("{mark} {}", c.line()));
+            }
+        }
+        return Ok(if checks.iter().any(|c| c.required && !c.ok) { 1 } else { 0 });
+    }
     let tools = Tools::locate()?;
     match cmd {
         Cmd::Analyze { common, track, json } => {
@@ -665,7 +687,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
         Cmd::Batch { targets, donor_dirs, out_dir, dry_run, an, track, out } => {
             batch(&tools, &targets, &donor_dirs, out_dir.as_deref(), dry_run, &an, &track, &out, term)
         }
-        Cmd::Tui { .. } | Cmd::Mcp => unreachable!("handled in main"),
+        Cmd::Tui { .. } | Cmd::Mcp | Cmd::Doctor { .. } => unreachable!("handled above"),
     }
 }
 

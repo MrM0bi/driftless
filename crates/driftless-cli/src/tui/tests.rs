@@ -200,3 +200,22 @@ fn batch_mode_shows_the_folder_layout_first() {
     let s = screen(&mut a);
     assert!(s.contains("Targets/") && s.contains("Donors/") && s.contains("Create these folders"), "{s}");
 }
+
+#[test]
+fn install_notice_shows_the_link_and_hides() {
+    use driftless_core::tools::{Check, MKVTOOLNIX_URL};
+    let mut a = app();
+    a.s.install = vec![Check::missing(
+        "mkvmerge",
+        false,
+        "not found: Matroska outputs are muxed by ffmpeg",
+        Some(MKVTOOLNIX_URL),
+    )];
+    let s = screen(&mut a);
+    assert!(s.contains("OPTIONAL mkvmerge"), "{s}");
+    assert!(s.contains(MKVTOOLNIX_URL), "{s}");
+    let (x, y) = find(&s, "Hide this notice");
+    click(&mut a, x, y);
+    assert!(!screen(&mut a).contains("mkvmerge"));
+    assert_eq!(a.s.settings.hidden_checks, ["mkvmerge"]);
+}

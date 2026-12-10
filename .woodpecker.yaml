@@ -1,9 +1,10 @@
 # driftless CI: Woodpecker.
-# PRs and pushes to main: fmt, clippy, tests (Linux; the GUI's audio output needs libasound2-dev) and
-# a Windows type-check (x86_64-pc-windows-gnu)
-# so the code keeps compiling for Windows. PRs additionally: conventional PR title.
-# Tags v*: the same checks, then release archives (Linux + Windows) attached to a GitHub release
-# (needs the repository secret github_token; docs/implementation-checklist.md, phase 5).
+# PRs and pushes to main: fmt, then clippy, tests (Linux; the GUI's audio output needs libasound2-dev)
+# and a Windows type-check (x86_64-pc-windows-gnu) so the code keeps compiling for Windows (PRs that
+# only touch docs skip those). PRs additionally: conventional PR title.
+# Tags v<version> (a release, made on request): the release build, CLI and GUI for Linux and Windows
+# (archives named by the version, YYYY-MM.N from git), attached to a GitHub release (needs the
+# repository secret github_token; docs/implementation-checklist.md, phase 5).
 
 when:
   - event: pull_request
@@ -12,11 +13,22 @@ when:
   - event: tag
     ref: refs/tags/v*
 
+# Full history: the version counts this month's commits (crates/driftless-core/build.rs).
+# Images are pinned by digest (tag kept for reading); update them on purpose.
+clone:
+  git:
+    image: woodpeckerci/plugin-git:2.12.1@sha256:b8d2401997be68ec25d62bd753fe5d30236e029fe007a5e823177e0e485ae205
+    settings:
+      depth: 0
+      partial: false
+
 variables:
-  - &rust rust:1
-  # Registry and build output live in the workspace so later steps reuse what earlier ones fetched.
-  # CI builds are throwaway: no debuginfo, no incremental, and dependencies at opt-level 0 (the
-  # workspace's opt-level 3 for dependencies only pays off when analysing real media locally).
+  - &rust rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
+  - &alpine alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  # Registry and build output live in the workspace. CI builds are throwaway: no debuginfo, no
+  # incremental, and dependencies at opt-level 0 (the workspace's opt-level 3 for dependencies only
+  # pays off when analysing real media locally; CARGO_PROFILE_DEV_PACKAGE_*_OPT_LEVEL cannot express
+  # the "*" package, hence --config on every cargo call).
   - &env
     CARGO_HOME: .cargo
     CARGO_TERM_COLOR: always
@@ -25,70 +37,57 @@ variables:
     CARGO_PROFILE_TEST_DEBUG: "0"
 
 steps:
-  fetch:
-    image: *rust
-    environment: *env
-    commands:
-      - cargo fetch --locked
-
   fmt:
     image: *rust
-    depends_on: [fetch]
     environment: *env
     commands:
       - rustup component add rustfmt
       - cargo fmt --all --check
 
-  clippy:
+  # Linux clippy, Linux tests and the Windows type-check in one container, one after another: one
+  # apt-get, one target/ (host build scripts and proc macros built once), and no parallel steps
+  # sharing CARGO_HOME (those stalled on cargo's file locks for an hour, PR #3). clippy and test do
+  # not share dependency builds (check-only metadata vs code), so they are two passes either way.
+  # Skipped for PRs that only touch docs (keep the list in step if a .md file is ever compiled in
+  # with include_str!).
+  check:
     image: *rust
     depends_on: [fmt]
+    when:
+      - event: pull_request
+        path:
+          exclude: ["**/*.md", "docs/**", "openspec/**", "LICENSE"]
+      - event: [push, tag]
     environment: *env
     commands:
       - apt-get update -qq && apt-get install -y -qq libasound2-dev >/dev/null
-      - rustup component add clippy
-      - cargo clippy --locked --all-targets --config 'profile.dev.package."*".opt-level=0' -- -D warnings
+      - rustup component add clippy && rustup target add x86_64-pc-windows-gnu
+      - export CFG='profile.dev.package."*".opt-level=0'
+      - cargo clippy --locked --all-targets --config "$CFG" -- -D warnings
+      - cargo test --locked --config "$CFG"
+      - cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets --config "$CFG" -- -D warnings
 
-  test:
+  build:
     image: *rust
-    # After clippy: both use target/, and sequential reuse beats two parallel cold builds.
-    depends_on: [clippy]
-    environment: *env
-    commands:
-      - apt-get update -qq && apt-get install -y -qq libasound2-dev >/dev/null
-      - cargo test --locked --config 'profile.dev.package."*".opt-level=0'
-
-  windows:
-    image: *rust
-    # Sequential: parallel steps sharing CARGO_HOME stalled on cargo's file locks (an hour, PR #3).
-    depends_on: [test]
-    # Type-checks the Windows target (clippy, no codegen); a release .exe comes with release automation.
-    environment:
-      CARGO_HOME: .cargo
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: target-windows
-    commands:
-      - rustup target add x86_64-pc-windows-gnu
-      - rustup component add clippy
-      - cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-
-  release-build:
-    image: *rust
-    depends_on: [windows]
+    depends_on: [check]
     when:
       event: tag
     environment: *env
     commands:
-      - apt-get update -qq && apt-get install -y -qq zip libasound2-dev >/dev/null
-      - curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz | tar -xJ -C /tmp
+      - apt-get update -qq && apt-get install -y -qq zip unzip libasound2-dev >/dev/null
+      # build.rs reads the version from git; a clone owned by another uid would make git refuse it.
+      - git config --global --add safe.directory "$CI_WORKSPACE"
+      - curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+      - echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  /tmp/zig.tar.xz" | sha256sum -c -
+      - tar -xJf /tmp/zig.tar.xz -C /tmp
       - export PATH="/tmp/zig-x86_64-linux-0.14.1:$PATH"
       - rustup target add x86_64-pc-windows-gnu
-      - cargo install --locked cargo-zigbuild
-      - scripts/release-build.sh "$CI_COMMIT_TAG"
+      - cargo install --locked --version 0.24.1 cargo-zigbuild
+      - scripts/release-build.sh "${CI_COMMIT_TAG:-}"
 
   release-publish:
-    image: alpine
-    depends_on: [release-build]
+    image: *alpine
+    depends_on: [build]
     when:
       event: tag
     environment:
@@ -100,7 +99,7 @@ steps:
       - scripts/release-publish.sh "$CI_COMMIT_TAG"
 
   pr-title:
-    image: alpine
+    image: *alpine
     when:
       event: pull_request
     commands:

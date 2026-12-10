@@ -26,6 +26,9 @@ editors, so the picture reads true) and restrained colour.
   one column per donor folder (the file as a choice, how it matched), result (where the file goes or
   went, the drift before and after as median and p95, buttons for the drift graph and the folder);
   the drift graph opens across the full width under its row.
+- Missing tools (installation check) show as a strip under the header, one line each: "Missing"
+  (red ground, the tool cannot be done without) or "Optional" (amber ground), the name, what does not
+  work, a "Get it" link and, for optional ones, "Hide" (remembered).
 - Step buttons: 10 px before the badge and after the label, whatever the label's length.
 
 ## Colour roles

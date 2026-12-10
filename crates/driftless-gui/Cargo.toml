@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "driftless-gui"
@@ -24,3 +25,6 @@ cpal = "0.15"
 rfd = { version = "0.15", default-features = false }
 [target.'cfg(not(windows))'.dependencies]
 rfd = "0.15"
+# The installation check asks the portal for its file chooser (zbus is already in through rfd).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

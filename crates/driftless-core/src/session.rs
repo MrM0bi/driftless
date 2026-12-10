@@ -8,6 +8,7 @@ use crate::batch::{self, Match, Outcome, Pair, RunOptions, Status};
 use crate::pipeline::{self, MuxOptions, MuxResult};
 use crate::plan::{DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source as Src, TrackId, TrackNames};
 use crate::probe::MediaInfo;
+use crate::tools::Check;
 use crate::{Codec, Event, Plan, PlanOptions, Progress, Tools, decode, probe, report};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -229,11 +230,21 @@ pub struct Settings {
     pub fill: bool,
     /// ffmpeg -max_interleave_delta 0 on every mux.
     pub strict_interleave: bool,
+    /// Optional installation checks the user dismissed (by name); they are not shown again.
+    pub hidden_checks: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { last_dir: None, codec: 0, muxer: 0, threshold_ms: 40.0, fill: true, strict_interleave: false }
+        Settings {
+            last_dir: None,
+            codec: 0,
+            muxer: 0,
+            threshold_ms: 40.0,
+            fill: true,
+            strict_interleave: false,
+            hidden_checks: vec![],
+        }
     }
 }
 
@@ -388,6 +399,8 @@ enum Msg {
     Muxed(Box<MuxResult>),
     OutputProbed(PathBuf, Result<MediaInfo, String>),
     Failed(String),
+    /// The installation check finished.
+    Checks(Vec<Check>),
     /// Folder batch: row `k` changed state; the batch ended (cancelled or not).
     BatchRow(usize, RowState),
     BatchDone(bool),
@@ -464,6 +477,8 @@ pub struct Session {
     pub focus_donor: usize,
     pub mode: Mode,
     pub folders: Folders,
+    /// The installation check ([`Session::run_checks`]); empty until it has run.
+    pub install: Vec<Check>,
     cancel: Arc<AtomicBool>,
     wake: Waker,
     tx: Sender<Msg>,
@@ -503,6 +518,7 @@ impl Session {
             focus_donor: 0,
             mode: Mode::Single,
             folders: Folders::default(),
+            install: vec![],
             cancel: Arc::new(AtomicBool::new(false)),
             wake,
             tx,
@@ -514,10 +530,7 @@ impl Session {
                 let line = format!("ffmpeg: {}{mkv}", t.ffmpeg.display());
                 s.log(LogKind::Dim, line)
             }
-            Err(e) => {
-                let e = format!("{e}. Put ffmpeg and ffprobe next to driftless or on PATH.");
-                s.log(LogKind::Bad, e)
-            }
+            Err(e) => s.log(LogKind::Bad, e.clone()),
         }
         s
     }
@@ -1184,6 +1197,30 @@ impl Session {
         }
     }
 
+    /// Check the installation in the background ([`crate::tools::check`] plus the front end's
+    /// `extra` checks); problems go to the log and to [`Session::notices`].
+    pub fn run_checks(&self, extra: impl FnOnce() -> Vec<Check> + Send + 'static) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let mut v = crate::tools::check();
+            v.extend(extra());
+            let _ = tx.send(Msg::Checks(v));
+            wake();
+        });
+    }
+
+    /// Failed checks to show: every missing requirement, and the optional ones not dismissed.
+    pub fn notices(&self) -> impl Iterator<Item = &Check> {
+        self.install.iter().filter(|c| !c.ok && (c.required || !self.settings.hidden_checks.contains(&c.name)))
+    }
+
+    /// Stop showing an optional check (remembered in the settings).
+    pub fn hide_check(&mut self, name: &str) {
+        if !self.settings.hidden_checks.iter().any(|n| n == name) {
+            self.settings.hidden_checks.push(name.to_string());
+        }
+    }
+
     /// Drain worker messages; returns what changed.
     pub fn pump(&mut self) -> Vec<Update> {
         let mut v = Vec::new();
@@ -1326,6 +1363,12 @@ impl Session {
                 self.done_job(if cancelled { "Cancelled" } else { "Batch" });
                 return Some(Update::BatchDone);
             }
+            Msg::Checks(v) => {
+                for c in v.iter().filter(|c| !c.ok) {
+                    self.log(if c.required { LogKind::Bad } else { LogKind::Warn }, c.line());
+                }
+                self.install = v;
+            }
             Msg::Failed(e) => {
                 self.phase = Phase::Idle;
                 let cancelled = e.ends_with("cancelled");
@@ -1375,6 +1418,23 @@ mod tests {
     fn session() -> Session {
         // No ffmpeg in unit tests: probing is skipped, paths are still assigned.
         Session::new(Err("no tools in tests".into()), Settings::default(), Arc::new(|| {}))
+    }
+
+    #[test]
+    fn install_notices_hide_only_optional_checks() {
+        let mut s = session();
+        s.handle(Msg::Checks(vec![
+            Check::found("ffprobe", true, "/usr/bin/ffprobe"),
+            Check::missing("ffmpeg", true, "not found", Some(crate::tools::FFMPEG_URL)),
+            Check::missing("mkvmerge", false, "not found", Some(crate::tools::MKVTOOLNIX_URL)),
+        ]));
+        let names = |s: &Session| s.notices().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["ffmpeg", "mkvmerge"]);
+        assert!(s.log.iter().any(|(k, l)| *k == LogKind::Warn && l.contains(crate::tools::MKVTOOLNIX_URL)));
+        s.hide_check("mkvmerge");
+        s.hide_check("ffmpeg");
+        assert_eq!(names(&s), ["ffmpeg"]);
+        assert_eq!(s.settings.hidden_checks, ["mkvmerge", "ffmpeg"]);
     }
 
     #[test]

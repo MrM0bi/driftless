@@ -134,6 +134,7 @@ pub struct App {
 pub fn run(files: Vec<PathBuf>) -> Result<()> {
     let tools = Tools::locate().map_err(|e| format!("{e:#}"));
     let mut app = App::new(tools, load_settings());
+    app.s.run_checks(Vec::new);
     // Folders as arguments: folders mode (target folder, then donor folders).
     if !files.is_empty() && files.iter().all(|f| f.is_dir()) {
         app.s.mode = Mode::Batch;
@@ -602,6 +603,7 @@ impl App {
             }
             Item::Act(a) => self.act(a),
             Item::Folder(_) => self.toast("Del removes this folder"),
+            Item::HideNotice(_) => self.toggle(it),
             Item::AddFolder => self.add_folder(),
             Item::OutDir if !busy => self.open_picker(Purpose::BatchOutFolder),
             Item::Pair(k) if !busy => {
@@ -653,6 +655,10 @@ impl App {
 
     /// Space on an item.
     fn toggle(&mut self, it: Item) {
+        if let Item::HideNotice(name) = &it {
+            self.s.hide_check(name);
+            return;
+        }
         if self.s.busy() && !matches!(it, Item::Segments(_) | Item::More | Item::AllChecks | Item::Check(_)) {
             return;
         }

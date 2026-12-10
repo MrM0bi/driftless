@@ -17,13 +17,15 @@ Other clients (Claude Desktop `claude_desktop_config.json` and similar):
 { "mcpServers": { "driftless": { "command": "C:\\Tools\\driftless.exe", "args": ["mcp"] } } }
 ```
 
-ffmpeg/ffprobe are found as for the CLI (`DRIFTLESS_FFMPEG`, next to the executable, PATH); set
-`env` in the client's config when the agent's environment lacks them.
+ffmpeg/ffprobe are found as for the CLI (`DRIFTLESS_FFMPEG`, next to the executable or in its
+`ffmpeg` folder, PATH); set `env` in the client's config when the agent's environment lacks them.
+The `doctor` tool says what is missing.
 
 ## Tools
 
 | Tool | Kind | What |
 |------|------|------|
+| `doctor` | instant | is ffmpeg/ffprobe (with the needed encoders) and mkvmerge installed; download links for what is missing |
 | `find_media {dir}` | instant | media files in a folder, with sizes |
 | `probe {path}` | instant | tracks (codec, channels, language, title, default, bitrate), duration |
 | `analyze {target, donors, json?, options?}` | job | speed, offset curve, segments, gaps, warnings, plan with codecs and sizes; writes nothing |
