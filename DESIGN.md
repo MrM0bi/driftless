@@ -59,7 +59,11 @@ the donor teal and violet on the ground colour, at the lower right of a rounded 
 car skid and as two audio tracks that stay together. At 16 and 24 px the bars blur, so those sizes
 use `driftless-small.svg` (the same arcs as solid strokes). `driftless.ico` (16-256) and the PNGs
 are renders of these two; the .ico becomes the .exe icon (`build.rs`, `zig rc`), the 256 px PNG the
-window icon.
+window icon. `wordmark-dark.svg` / `wordmark-light.svg` (README header) put the icon beside the
+wordmark, its letters converted to paths (no font needed), with light or dark letters per theme.
+
+README screenshots (`assets/screenshots/`) come from the GUI's smoke mode at 1440×900 and a 150×42
+TUI capture, on *Tears of Steel* (CC BY) and a 25 fps copy of it; no frames from other films.
 
 ## Motion
 
