@@ -4,7 +4,7 @@
 # only touch docs skip those). PRs additionally: conventional PR title.
 # Tags v<version> (a release, made on request): the release build, CLI and GUI for Linux and Windows
 # (archives named by the version, YYYY-MM.N from git), attached to a GitHub release (needs the
-# repository secret github_token; docs/implementation-checklist.md, phase 5).
+# repository secret GITHUB_ACCESS_TOKEN; docs/implementation-checklist.md, phase 5).
 
 when:
   - event: pull_request
@@ -92,7 +92,7 @@ steps:
       event: tag
     environment:
       GITHUB_TOKEN:
-        from_secret: github_token
+        from_secret: GITHUB_ACCESS_TOKEN
       GITHUB_REPO: MrM0bi/driftless
     commands:
       - apk add --no-cache curl jq >/dev/null

@@ -53,6 +53,6 @@ ffprobe in `ffmpeg/`: a pinned, checksummed LGPL build from FFmpeg-Builds, plus 
 `driftless-<version>-linux-x86_64.tar.gz`, fetch the bundled ffmpeg's source and build scripts as two
 more assets (LGPL: the source ships with the
 binaries) and attaches everything to a GitHub release with generated notes
-(`scripts/release-publish.sh`, repository secret `github_token` with contents: write). To update
+(`scripts/release-publish.sh`, repository secret `GITHUB_ACCESS_TOKEN` with contents: write). To update
 ffmpeg, replace the pinned values in `scripts/release-build.sh` with a newer month-end autobuild and
 check `driftless doctor` with it on Windows.
