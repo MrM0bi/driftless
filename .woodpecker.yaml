@@ -74,7 +74,7 @@ steps:
       event: tag
     environment: *env
     commands:
-      - apt-get update -qq && apt-get install -y -qq zip unzip libasound2-dev >/dev/null
+      - apt-get update -qq && apt-get install -y -qq zip unzip jq libasound2-dev >/dev/null
       # build.rs reads the version from git; a clone owned by another uid would make git refuse it.
       - git config --global --add safe.directory "$CI_WORKSPACE"
       - curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz

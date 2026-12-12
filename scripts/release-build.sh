@@ -8,18 +8,38 @@
 #   ffmpeg-<ffmpeg version>-source.tar.gz    the bundled ffmpeg's source and the scripts it was built
 #   ffmpeg-builds-<autobuild>.tar.gz         with (LGPL: the source goes where the binaries go)
 # Needs: full git history, rustup target x86_64-pc-windows-gnu, zig and cargo-zigbuild on PATH, curl,
-# unzip, zip.
+# jq, unzip, zip.
 set -eu
 tag="${1:-}"
 [ "$(git rev-parse --is-shallow-repository)" = false ] || { echo "shallow clone: the version needs the full history"; exit 1; }
 
-# The Windows ffmpeg: BtbN's LGPL shared build from a month-end autobuild (those are kept). To
-# update, pick a newer month-end autobuild of the same kind and replace all five values.
-FF_AUTOBUILD=autobuild-2026-10-31-12-59
-FF_VERSION=n8.1.3-27-g8dca1586f4
-FF_COMMIT=8dca1586f468bfcbb78ae3ed618af1361d9f140a
-FF_ZIP=ffmpeg-$FF_VERSION-win64-lgpl-shared-8.1
-FF_SHA256=5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab
+# The Windows ffmpeg: the newest release line (nX.Y, not master) of FFmpeg-Builds' LGPL shared
+# Windows build, from the newest month-end autobuild (FFmpeg-Builds deletes the daily ones; the
+# month-end ones stay, so the links in the zip keep working). The download is checked against the
+# SHA-256 GitHub publishes for it. FF_AUTOBUILD=autobuild-... pins another autobuild.
+api=https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases
+releases=$(curl -fsSL "$api?per_page=100")
+if [ -z "${FF_AUTOBUILD:-}" ]; then
+  # Months before the current one; the last autobuild of each is its month-end build.
+  month=$(date -u +%Y-%m)
+  FF_AUTOBUILD=$(printf '%s' "$releases" | jq -r --arg m "$month" '
+    [.[].tag_name | select(startswith("autobuild-")) | select(.[10:17] < $m)]
+    | group_by(.[10:17]) | map(max) | max // empty')
+fi
+[ -n "$FF_AUTOBUILD" ] || { echo "no month-end ffmpeg autobuild found"; exit 1; }
+# The newest release line's asset: ffmpeg-n<version>-win64-lgpl-shared-<X.Y>.zip.
+asset=$(printf '%s' "$releases" | jq -c --arg t "$FF_AUTOBUILD" '
+  [.[] | select(.tag_name == $t) | .assets[] | select(.name | test("^ffmpeg-n.*-win64-lgpl-shared-[0-9.]+\\.zip$"))]
+  | max_by(.name | capture("-(?<v>[0-9.]+)\\.zip$").v | split(".") | map(tonumber)) // empty')
+[ -n "$asset" ] || { echo "$FF_AUTOBUILD has no release-line LGPL shared Windows build"; exit 1; }
+FF_ZIP=$(printf '%s' "$asset" | jq -r '.name | rtrimstr(".zip")')
+FF_SHA256=$(printf '%s' "$asset" | jq -r '.digest // "" | ltrimstr("sha256:")')
+[ -n "$FF_SHA256" ] || { echo "GitHub lists no SHA-256 for $FF_ZIP"; exit 1; }
+# ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1 -> version n9.1-7-gb19b76de55, commit b19b76de55
+FF_VERSION=$(printf '%s' "$FF_ZIP" | sed 's/^ffmpeg-//; s/-win64-lgpl-shared-.*//')
+short=$(printf '%s' "$FF_VERSION" | sed 's/.*-g//')
+FF_COMMIT=$(curl -fsSL "https://api.github.com/repos/FFmpeg/FFmpeg/commits/$short" | jq -r .sha)
+echo "bundling ffmpeg $FF_VERSION ($FF_AUTOBUILD, commit $FF_COMMIT)"
 
 cargo build --locked --release -p driftless-cli -p driftless-gui
 cargo zigbuild --locked --release --target x86_64-pc-windows-gnu -p driftless-cli -p driftless-gui
