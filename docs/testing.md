@@ -46,7 +46,8 @@ the German release lacks) are gaps filled with the original audio. Until phase 3
 measured at +11.440 s from four probes locked onto repetitive music; the wide search found the real
 offset (r ≈ 0.93 throughout the credits) and pruning removed the false level.
 
-Segmented residual: median 0.4 ms, p95 5 ms. A single offset leaves 57 % of probes outside 30 ms.
+Segmented residual: median 0.4 ms, p95 5 ms (the same with the penalised partition, Dec 2026: the
+same 7 segments, offsets within 1.5 ms). A single offset leaves 57 % of probes outside 30 ms.
 
 End to end (`mux`, then verification): **PASS**, 100 % of 386 confident probes within 40 ms,
 median 0.4 ms, p95 5.0 ms, max 11.2 ms.
@@ -57,6 +58,9 @@ the edit step a single offset cannot follow.
 
 `--codec aac --default`: **PASS**, median 0.3 ms, p95 5.0 ms (before the encoder-priming fix the
 median was a constant 21 ms, which verification rejected); the new track is the only default.
+`--codec aac` muxed on Linux (ffmpeg 8.0) and on Windows (ffmpeg 9.1, mkvmerge): both **PASS**,
+median 0.3 ms, and each file verifies the same with the other ffmpeg (Dec 2026; with the old early
+start, ffmpeg 9.1 measured a constant 21.3 ms and failed).
 
 An audio-only donor (`Southpaw_DE.m4a`, the DE track stream-copied out of the MP4) gives the same
 speed, segments and residuals; the language is still guessed from the file name.
@@ -90,6 +94,36 @@ low-correlation outlier probes, worst 273 ms at r 0.30).
 
 `--nudge-ms 40` makes the offset +15 ms, so `auto` stream-copies the AAC: **PASS** against the
 expected 40 ms (median 0.7 ms), and `--integrity` finds the video and original audio bit-identical.
+
+### Set 3: LOTR Fellowship and The Two Towers (different mixes; not in the regression tests)
+
+`LOTR/` in the media folder, not in the regression tests (a 27 GB target):
+
+| File | Role | Facts |
+|------|------|-------|
+| `The Lord of the Rings- The Fellowship of the Ring_(2001)_Bluray-2160p.mkv` | target | HEVC 23.976 fps, AAC 7.1 eng (new remix), 17 DVD subtitle tracks, 13698.37 s |
+| `Der Herr der Ringe - Die Gefährten Extended - Moflix-Stream.mp4` | donor | H.264 23.976 fps, AAC 2.0 `und` (older mix), 13699.24 s |
+
+Speed 1, offset ≈ **-0.683 s**. The mixes differ, so the mix envelope places only 229 of 1369 probes
+(median r 0.12, 164 of them in the end credits); the side fallback brings it to 432 (Dec 2026). The
+dub drifts reel by reel (a sawtooth of 60-90 ms over 15-20 min, then a jump back): the old level rule
+made 38 segments (15 of them on two probes), the penalised partition makes 20, two drifting
+(-82, -45 ppm); a single offset is off by up to ~100 ms in places.
+
+End to end with `--linear` (ffmpeg muxer): **FAIL**, 62 % of 439 confident probes within 40 ms,
+median 15 ms, p95 102 ms. Before the side envelope the same mux was *not measurable* (225 of 1369
+confident) and failed for that. With the old 38 segments: sync **ok**, 98 % of 436 confident
+probes within 40 ms, median 3.0 ms, p95 15 ms. With the 16 segments (drift rendered, `--codec aac`):
+sync **ok**, 95 % of 434 within 40 ms, median 3.9 ms. Both ffmpeg muxes failed interleaving (added audio
+7.06 s from its video), with 17 sparse subtitle tracks in the file: an open ffmpeg-muxer issue.
+
+The Two Towers (Extended, same kind of pair, 14132 s): 213 of 1412 probes confident (15 %), but in
+every 10-minute stretch; 10 segments. In the end credits the German track steps +180 ms at about
+3:44 with only three probes after it; a drift from four probes bridged it until drifts needed 12
+probes spread over the segment, and the boundary sat 350 s early until every confident probe
+narrowed it. End to end (`--codec aac`, ffmpeg muxer): **PASS**, 99 % of 211 within 40 ms, median
+4.5 ms, p95 20.6 ms, interleaving 0.27 s. Before the coverage rule it was *unverified* (15 % < 25 %),
+and the bridged credits measured -96...-219 ms after the mux.
 
 ## Windows and the GUI
 

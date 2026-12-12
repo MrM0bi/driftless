@@ -13,7 +13,7 @@
 //! video is never decoded or re-encoded; sidecars are removed afterwards in every case.
 
 use crate::plan::{Codec, DonorPlan, Kind, Muxer, NewAudio, Plan, Source as Src, Speed, TrackId};
-use crate::probe::MediaInfo;
+use crate::probe::{AudioStream, MediaInfo};
 use crate::progress::Cancelled;
 use crate::{Progress, Tools};
 use anyhow::{Context, Result, bail};
@@ -321,12 +321,11 @@ fn render_copy(
 
 /// `setts` expression mapping donor timestamps onto the target timeline, piecewise per segment.
 pub fn retime_expr(dp: &DonorPlan) -> String {
-    let s = dp.speed.factor;
     let runs = dp.donor_runs();
-    let piece = |off: f64| format!("TS/{s:.12}+{off:.6}/TB");
-    let mut e = piece(runs.first().map(|r| r.1).unwrap_or(0.0));
-    for (d, off) in runs.iter().skip(1) {
-        e = format!("if(gte(TS*TB\\,{d:.6})\\,{}\\,{e})", piece(*off));
+    let piece = |scale: f64, off: f64| format!("TS*{scale:.12}+{off:.6}/TB");
+    let mut e = runs.first().map_or_else(|| piece(1.0 / dp.speed.factor, 0.0), |r| piece(r.1, r.2));
+    for (d, scale, off) in runs.iter().skip(1) {
+        e = format!("if(gte(TS*TB\\,{d:.6})\\,{}\\,{e})", piece(*scale, *off));
     }
     format!("setts=ts=max(0\\,{e})")
 }
@@ -360,7 +359,7 @@ fn render_audio(
     let ch = ds.channels.max(1) as usize;
     let layout = ds.channel_layout.clone().unwrap_or_else(|| default_layout(ch));
     let rate = a.sample_rate;
-    let mut dec = decoder(tools, &donor.path, a.track, dp.speed, ds.sample_rate, rate, ch, None)?;
+    let mut dec = decoder(tools, donor, a.track, dp.speed, rate, ch, None)?;
     let dec_err = drain_stderr(&mut dec);
 
     let mut enc_cmd = tools.ffmpeg();
@@ -391,7 +390,9 @@ fn render_audio(
     let mut filler =
         if dp.fill { Some(ref_decoder(tools, target, dp.target_ref_track, rate, ch, None)?) } else { None };
     let total = (target.duration * rate as f64).ceil() as i64;
-    let window = Window { start: encoder_delay(a.codec), end: total, src_base: 0, fill_base: 0 };
+    // No early start for the encoder's priming: the encoder signals it (first block before 0),
+    // and players drop it (ffmpeg 9 does; driftless trims it where the local ffmpeg does not).
+    let window = Window { start: 0, end: total, src_base: 0, fill_base: 0 };
     let routed = route(
         dp,
         rate,
@@ -432,20 +433,27 @@ fn render_audio(
     Ok(())
 }
 
+/// The decode's first filter; the priming trim applies from the start of the file only (a seek
+/// lands on timestamps, past it).
+fn lead(a: &AudioStream, seek: Option<f64>) -> String {
+    crate::decode::lead_filter(if seek.is_some() { 0 } else { a.priming })
+}
+
 /// ffmpeg decoding a donor audio track to stretched f32 PCM on stdout, optionally from donor
 /// time `seek` on (approximate to the sample; for previews).
 #[allow(clippy::too_many_arguments)]
 pub fn decoder(
     tools: &Tools,
-    path: &Path,
+    media: &MediaInfo,
     track: usize,
     speed: Speed,
-    in_rate: u32,
     rate: u32,
     ch: usize,
     seek: Option<f64>,
 ) -> Result<Child> {
-    let mut chain = vec!["aresample=async=1:first_pts=0".to_string()];
+    let a = media.audio.get(track).context("donor track out of range")?;
+    let (path, in_rate) = (&media.path, a.sample_rate);
+    let mut chain = vec![lead(a, seek)];
     match stretch_filter(speed, rate) {
         Some(f) => chain.push(f),
         None if rate != in_rate => chain.push(format!("aresample={rate}")),
@@ -483,7 +491,7 @@ pub fn ref_decoder(
     cmd.arg("-i")
         .arg(&target.path)
         .args(["-map", &format!("0:a:{track}"), "-vn", "-sn", "-dn"])
-        .args(["-af", "aresample=async=1:first_pts=0"])
+        .args(["-af", &lead(target.audio.get(track).context("target track out of range")?, seek)])
         .args(["-ac", &ch.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -726,22 +734,10 @@ fn assemble_mkvmerge(
     Ok(report)
 }
 
-/// Priming samples an ffmpeg encoder puts in front of the audio that Matroska playback does not
-/// remove (measured: an impulse muxed through each encoder comes back this much later). The router
-/// starts that many frames early so the decoded track lands on time.
-pub fn encoder_delay(codec: Codec) -> i64 {
-    match codec {
-        Codec::Aac => 1024,
-        Codec::Ac3 | Codec::Eac3 => 256,
-        Codec::Opus => 312,
-        Codec::Flac | Codec::Copy => 0,
-    }
-}
-
 /// Target frames to produce, and where the PCM sources start.
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
-    /// First target frame written (a full render starts `encoder_delay` frames in).
+    /// First target frame written (0 for a full render).
     pub start: i64,
     /// One past the last target frame.
     pub end: i64,
@@ -765,12 +761,19 @@ pub fn route(
     progress: &dyn Progress,
 ) -> Result<bool> {
     let r = rate as f64;
-    // Segment boundaries and offsets in frames.
+    // Segment boundaries in frames; a constant offset as whole frames (sample-exact copies), a
+    // drifting one as a line in frames.
     let segs: Vec<(i64, i64)> =
         dp.segments.iter().map(|s| ((s.start * r).round() as i64, (s.offset * r).round() as i64)).collect();
     if segs.is_empty() {
         bail!("plan has no segments");
     }
+    let lines: Vec<(f64, f64, f64)> = dp.segments.iter().map(|s| (s.start * r, s.offset * r, s.drift)).collect();
+    // Source position of output frame n in segment k: whole frames, or fractional with drift.
+    let pos = |k: usize, n: i64| -> Pos {
+        let (s0, o, d) = lines[k];
+        if d == 0.0 { Pos::Whole(n - segs[k].1) } else { Pos::Frac(n as f64 - (o + d * (n as f64 - s0))) }
+    };
     let xf = ((CROSSFADE * r) as i64).max(1);
     let mut src = Source::new(src, ch, (KEEP_BACK * r) as i64, w.src_base);
     let mut fill = fill.map(|f| Source::new(f, ch, (KEEP_BACK * r) as i64, w.fill_base));
@@ -799,15 +802,15 @@ pub fn route(
         }
         let in_gap = gi < gaps.len() && n >= gaps[gi].0;
         // Near the end of a gap the dub fades in with the segment that starts there.
-        let off = match segs.get(seg + 1) {
-            Some(next) if in_gap && next.0 == gaps[gi].1 && 2 * n >= gaps[gi].0 + gaps[gi].1 => next.1,
-            _ => segs[seg].1,
+        let k = match segs.get(seg + 1) {
+            Some(next) if in_gap && next.0 == gaps[gi].1 && 2 * n >= gaps[gi].0 + gaps[gi].1 => seg + 1,
+            _ => seg,
         };
-        src.read_frame(n - off, &mut frame)?;
+        src.read(pos(k, n), &mut frame)?;
         // Crossfade from the previous segment over the first `xf` frames of a new one.
         let after_gap = gaps.iter().any(|g| g.1 == segs[seg].0);
-        if seg > 0 && n - segs[seg].0 < xf && off == segs[seg].1 && !after_gap {
-            src.read_frame(n - segs[seg - 1].1, &mut a)?;
+        if seg > 0 && n - segs[seg].0 < xf && k == seg && !after_gap {
+            src.read(pos(seg - 1, n), &mut a)?;
             let wt = (n - segs[seg].0) as f32 / xf as f32;
             for (f, x) in frame.iter_mut().zip(&a) {
                 *f = *f * wt + *x * (1.0 - wt);
@@ -842,6 +845,61 @@ pub fn route(
     Ok(src.eof)
 }
 
+/// A source position: a whole frame, or between frames (drifting segments).
+#[derive(Clone, Copy, Debug)]
+enum Pos {
+    Whole(i64),
+    Frac(f64),
+}
+
+/// Taps and phases of the fractional-delay filter (Kaiser-windowed sinc).
+const TAPS: usize = 16;
+const PHASES: usize = 1024;
+
+/// `PHASES + 1` rows of `TAPS` weights: row p delays by p / PHASES frames; tap j reads frame
+/// `floor(pos) - TAPS/2 + 1 + j`. Flat to about 0.9 of Nyquist (21 kHz at 48 kHz).
+fn sinc_table() -> &'static [[f32; TAPS]] {
+    static T: std::sync::OnceLock<Vec<[f32; TAPS]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let beta = 7.0f64;
+        let i0 = |x: f64| {
+            // Modified Bessel function of the first kind, order 0.
+            let (mut sum, mut term) = (1.0, 1.0);
+            for k in 1..50 {
+                term *= (x / 2.0) / k as f64;
+                sum += term * term;
+            }
+            sum
+        };
+        let cutoff = 0.95;
+        (0..=PHASES)
+            .map(|p| {
+                let frac = p as f64 / PHASES as f64;
+                let mut row = [0f32; TAPS];
+                let mut sum = 0.0;
+                for (j, w) in row.iter_mut().enumerate() {
+                    let x = j as f64 - (TAPS / 2 - 1) as f64 - frac;
+                    let sinc = if x.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
+                    };
+                    let t = x / (TAPS / 2) as f64;
+                    let win = if t.abs() >= 1.0 { 0.0 } else { i0(beta * (1.0 - t * t).sqrt()) / i0(beta) };
+                    let v = sinc * win;
+                    sum += v;
+                    *w = v as f32;
+                }
+                // Unity gain at DC.
+                for w in row.iter_mut() {
+                    *w /= sum as f32;
+                }
+                row
+            })
+            .collect()
+    })
+}
+
 /// Sequential PCM reader with a look-back window.
 struct Source<R: Read> {
     r: BufReader<R>,
@@ -859,6 +917,39 @@ impl<R: Read> Source<R> {
 
     fn frames(&self) -> i64 {
         (self.buf.len() / self.ch) as i64
+    }
+
+    /// The source at `p`; between frames by windowed-sinc interpolation.
+    fn read(&mut self, p: Pos, out: &mut [f32]) -> Result<()> {
+        let x = match p {
+            Pos::Whole(m) => return self.read_frame(m, out),
+            Pos::Frac(x) => x,
+        };
+        let m0 = x.floor();
+        let phase = ((x - m0) * PHASES as f64).round() as usize;
+        let m0 = m0 as i64;
+        if phase == 0 {
+            return self.read_frame(m0, out);
+        }
+        if phase == PHASES {
+            return self.read_frame(m0 + 1, out);
+        }
+        let first = m0 - (TAPS / 2) as i64 + 1;
+        // Load up to the last tap (reading never drops frames ahead of the oldest one needed).
+        self.read_frame(first + TAPS as i64 - 1, out)?;
+        let row = &sinc_table()[phase];
+        out.fill(0.0);
+        for (j, w) in row.iter().enumerate() {
+            let m = first + j as i64;
+            if m < self.base || m >= self.base + self.frames() {
+                continue;
+            }
+            let i = (m - self.base) as usize * self.ch;
+            for (o, v) in out.iter_mut().zip(&self.buf[i..i + self.ch]) {
+                *o += w * v;
+            }
+        }
+        Ok(())
     }
 
     /// Frame `m` of the stretched donor, silence outside its range.
@@ -950,7 +1041,10 @@ mod tests {
         let v = |base: f32| -> Vec<u8> { (0..100).flat_map(|i| (base + i as f32 / 1000.0).to_le_bytes()).collect() };
         let (src, orig) = (v(0.0), v(0.5));
         let plan = dp(
-            vec![PlanSegment { start: 0.0, offset: 0.0 }, PlanSegment { start: 10.0, offset: 5.0 }],
+            vec![
+                PlanSegment { start: 0.0, offset: 0.0, drift: 0.0 },
+                PlanSegment { start: 10.0, offset: 5.0, drift: 0.0 },
+            ],
             vec![Gap { start: 5.0, end: 10.0, kind: GapKind::Cut, uncertainty: 0.0, by_video: false, gain_db: None }],
         );
         let mut out = Vec::new();
@@ -966,7 +1060,13 @@ mod tests {
     fn routes_segments_with_offsets() {
         // Mono source counting 0..100; offset +2 frames, then -3 frames from frame 10.
         let src: Vec<u8> = (0..100).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        let plan = dp(vec![PlanSegment { start: 0.0, offset: 2.0 }, PlanSegment { start: 10.0, offset: -3.0 }], vec![]);
+        let plan = dp(
+            vec![
+                PlanSegment { start: 0.0, offset: 2.0, drift: 0.0 },
+                PlanSegment { start: 10.0, offset: -3.0, drift: 0.0 },
+            ],
+            vec![],
+        );
         let mut out = Vec::new();
         let w = Window { start: 0, end: 14, src_base: 0, fill_base: 0 };
         route(&plan, 1, 1, w, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
@@ -981,7 +1081,13 @@ mod tests {
     fn routes_a_window_from_a_seeked_source() {
         // The same plan, rendered only for frames 12..14 from a source that starts at frame 10.
         let src: Vec<u8> = (10..100).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        let plan = dp(vec![PlanSegment { start: 0.0, offset: 2.0 }, PlanSegment { start: 10.0, offset: -3.0 }], vec![]);
+        let plan = dp(
+            vec![
+                PlanSegment { start: 0.0, offset: 2.0, drift: 0.0 },
+                PlanSegment { start: 10.0, offset: -3.0, drift: 0.0 },
+            ],
+            vec![],
+        );
         let mut out = Vec::new();
         let w = Window { start: 12, end: 14, src_base: 10, fill_base: 0 };
         route(&plan, 1, 1, w, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
@@ -989,8 +1095,42 @@ mod tests {
     }
 
     #[test]
+    fn routes_drift_by_interpolation() {
+        // A 0.01 cycles/frame sine; offset 0 at frame 0 drifting +1 frame per 1000 frames:
+        // output frame n reads source position n - n/1000.
+        let f = |x: f64| (2.0 * std::f64::consts::PI * 0.01 * x).sin();
+        let src: Vec<u8> = (0..3000).flat_map(|i| (f(i as f64) as f32).to_le_bytes()).collect();
+        let plan = dp(vec![PlanSegment { start: 0.0, offset: 0.0, drift: 0.001 }], vec![]);
+        let mut out = Vec::new();
+        let w = Window { start: 0, end: 2500, src_base: 0, fill_base: 0 };
+        route(&plan, 1, 1, w, &src[..], None::<&[u8]>, &mut out, &crate::progress::Silent).unwrap();
+        let v = pcm(&out);
+        for n in (100..2400).step_by(37) {
+            let want = f(n as f64 - n as f64 / 1000.0);
+            assert!((v[n] as f64 - want).abs() < 2e-3, "frame {n}: {} != {want}", v[n]);
+        }
+    }
+
+    #[test]
+    fn retimes_subtitles_with_drift() {
+        // Offset 1 s at 0, drifting 0.001 s/s: target t plays donor t - (1 + 0.001 t).
+        let plan = dp(vec![PlanSegment { start: 0.0, offset: 1.0, drift: 0.001 }], vec![]);
+        for t in [10.0, 500.0, 2000.0] {
+            let d = t - (1.0 + 0.001 * t);
+            assert!((plan.donor_to_target(d) - t).abs() < 1e-9);
+        }
+        assert!((plan.offset_at(500.0) - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
     fn retimes_subtitles_piecewise() {
-        let plan = dp(vec![PlanSegment { start: 0.0, offset: 1.0 }, PlanSegment { start: 6.0, offset: 2.0 }], vec![]);
+        let plan = dp(
+            vec![
+                PlanSegment { start: 0.0, offset: 1.0, drift: 0.0 },
+                PlanSegment { start: 6.0, offset: 2.0, drift: 0.0 },
+            ],
+            vec![],
+        );
         // Donor 4 s and later play with offset 2.
         assert_eq!(plan.donor_runs()[1].0, 4.0);
         assert!((plan.donor_to_target(3.0) - 4.0).abs() < 1e-9);

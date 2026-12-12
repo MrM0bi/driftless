@@ -55,7 +55,13 @@ Subtitles of a donor are retimed with the same map as its audio (speed and every
 | `--ref-track N` | donor track in the target reference's language, else the dub | donor track used for analysis |
 | `--speed R` | detect | force the speed factor (`1001/1000`, `25/24`, `1.0005`) |
 | `--step S` | 10 | seconds between fine probes |
-| `--linear` | off | one offset per donor even when edit steps were found |
+| `--window S` | 15 | length of a fine probe's window |
+| `--min-confidence R` | 0.25 | correlation a probe needs to count |
+| `--sensitivity [Dn=]X` | 0.5 | how eagerly the offset is split into segments: 0 = one offset, 1 = every change the probes show; per donor with `D2=0.3` |
+| `--drift [Dn=]MODE` | auto | drift (a slowly changing offset) inside a segment: `auto` where it clearly fits, `off`, `on` |
+| `--min-segment-probes N` | 3 | fewest supported probes a segment needs |
+| `--min-segment-length S` | 30 | shortest segment |
+| `--linear` | off | one offset per donor (same as `--sensitivity 0`) |
 | `--no-cache` | off | do not read or write cached envelopes |
 
 ## mux
@@ -65,7 +71,8 @@ Subtitles of a donor are retimed with the same map as its audio (speed and every
   (`.<stem>.partial.d0a1.mka`, `.mks` for subtitles), then the kept target streams and the sidecars
   are muxed into the dotfile `.<output stem>.partial.mkv` (media servers ignore both), verified, then
   renamed. Sidecars are always removed; a failed verification deletes the output (`--keep-failed`
-  renames it to `*.FAILED.mkv`).
+  renames it to `*.FAILED.mkv`). A track whose sync cannot be measured (too few confident probes)
+  makes the result UNVERIFIED instead: the output is kept under its name, exit code 3.
 - Verification: track counts, video copied, language tags, duration, interleaving (added audio
   within 2 s of the video around it in the file), and per added audio track the sync along the whole
   runtime.
@@ -150,6 +157,7 @@ Moving the cursor onto a nudge row points the strip at that donor or segment.
 | 0 | success (mux/verify: verification passed) |
 | 1 | error (missing tool, unreadable file, no match found, ...); `doctor`: something required is missing |
 | 2 | verification failed |
+| 3 | written but unverified: the sync of an added track could not be measured (check it by ear); `batch`: some pair unverified, none failed or errored |
 | 130 | cancelled |
 
 ## JSON

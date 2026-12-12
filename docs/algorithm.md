@@ -25,12 +25,22 @@ target_time = donor_time / speed + offset(segment)
   Robot; median correlation 0.69 → 0.47), with the same segments and offsets; L−R left 58 and 116.
   The centre carries far more shared effects and foley than differing dialogue, and a stereo dub
   folds its own centre into L and R anyway.
+- **Side envelope** (second feature, fallback only): tracks with two or more channels also yield
+  `c0 − c1` (left minus right) from the same decode pass, as log energy over 20 ms. It cancels what
+  is panned to the centre (mostly dialogue) and keeps the stereo music and effects. It helps where
+  the two mixes differ: LOTR Fellowship (Extended), 2160p BD 7.1 (new remix) against a German web
+  stream (AAC 2.0, older mix), gave 229 confident of 1369 probes on the mix alone (median r 0.12,
+  most of them in the end credits) and 432 with the side fallback; at a deliberately wrong offset
+  it found nothing. On Southpaw and The Wild Robot the side never places a probe (their side
+  matches stay below r 0.4, and most of the weaker ones were wrong), so their results are
+  unchanged. A side more than 30 dB below the mix (dual mono) is dropped.
 - Envelope: log energy over 2 ms windows at a 1 ms hop, floor -70 dB. Envelopes, not waveforms,
   because the dub's dialogue differs from the original's; raw waveform correlation collapses in
   dialogue scenes while energy transients of the shared M&E stem still line up.
 - Detrending (subtract a centred moving average: 250 ms fine, 500 ms coarse) removes level and mix
   differences, leaving transients.
-- Envelopes are cached (`<cache dir>/driftless/env-<hash>.f32`, keyed on path, size, mtime, track and
+- Envelopes are cached (`<cache dir>/driftless/env-<hash>.f32`, the side as `side-<hash>.f32`, empty
+  when the track has no usable side; keyed on path, size, mtime, track and
   envelope version). Decoding a 2 h UHD file over a network mount takes 40-140 s; the cache makes
   re-runs and the verification's target decode free. `--no-cache` disables it.
 
@@ -54,9 +64,13 @@ right one stands out (Southpaw: 19/24 windows agree vs 2/24; Wild Robot: 21/24 v
 A 15 s window every 10 s along the warped 1 kHz donor envelope, searched within ±2 s of the coarse
 line. Sub-sample peak by parabolic interpolation. A probe is *confident* with r >= 0.25, peak ratio
 >= 1.15 and the peak not on the search edge. Typical precision on confident probes: under 1 ms.
+A window the mix cannot place is measured again on the side envelope (when both tracks have one),
+confident there only with r >= 0.4 and peak ratio >= 1.3; `probes[].feature` says which (`mix`,
+`side`). The precision is the same (LOTR end credits: median deviation 0.4 ms either way).
 
 Probes the near search cannot place are searched again within ±300 s (`wide_margin`) and accepted
 only with r >= 0.35 and peak ratio >= 1.5, since a wide search has far more chances to hit noise.
+The wide search runs on the mix only.
 This finds scenes cut from or added to one release, and on Southpaw it found that the end credits
 run 6.8 s later in the German release (r ≈ 0.93 at +17.833 s), which the near search had matched
 to repetitive credits music one period off.
@@ -67,12 +81,44 @@ to repetitive credits music one period off.
   with slope 0 and once with a free slope.
 - The exact candidate speed is kept unless the free slope implies drift beyond 250 ms over the
   runtime **and** explains clearly more probes. Edit steps otherwise tilt the line to a bogus speed.
-- Segments: the time-ordered residuals are split into levels: a new level starts when at least
-  2 consecutive confident probes agree within 8 ms and sit more than 15 ms from the current level.
-  Isolated deviating probes are outliers. The level follows slow creep (median of its last 15 probes).
-- Pruning: a level whose stretch is explained better (by 0.05 mean correlation, 4 s windows) by a
-  neighbour's offset is merged into that neighbour; equal neighbours then join. This removes levels
-  locked onto repetitive music.
+- **Segments** (`fit::partition`, change-point detection as in alass's split penalty):
+  1. *Support*: a confident probe counts only when at least 2 others within ±60 s agree within
+     15 ms (plus the largest drift over their distance). Strays minutes apart drop out (LOTR made
+     15 two-probe levels with the old level rule, one of them -201 ms over 7 minutes).
+  2. *Weights*: each probe by its evidence, `((r - 0.15) / 0.35)^2` clamped to 0.01...1.
+  3. *Optimal partition*: segments, each a line `offset + drift * (t - start)`, minimising
+     `sum w * (residual / scale)^2 + penalty * segments (+ penalty per drifting segment)`, solved
+     exactly by dynamic programming over segment ends with O(1) weighted least squares from prefix
+     sums (1400 probes: under 1 ms). `scale` is the probes' robust noise (median neighbour
+     difference), at least 4 ms: differences of a few ms do not matter for sync and the probe noise
+     (often 0.5 ms) would make every wobble a segment. `penalty = 10 * 10^((0.5 - sensitivity) * 2)
+     * ln n`: sensitivity 0.5 is the default, the slider spans a hundredfold, 0 means one segment.
+  4. *Constraints*: at least `--min-segment-probes` (3) probes and `--min-segment-length` (30 s).
+     A drift needs 300 s, may reach 500 ppm, and must move the offset at least 15 ms over its segment
+     (Southpaw's first segment fits -3 ppm, 10 ms over 49 minutes: flat). Drift modes: auto (a slope
+     where it pays for its penalty), off, on.
+  A drift also needs at least 12 probes, at least 2 in each third of its segment: two clusters on
+  both sides of a step (nothing measured in between) fit any line. The Two Towers' credits made a
+  +350 ppm drift from four probes around a +180 ms step before this rule.
+  5. *Merging*: neighbouring segments whose lines stay within 12 ms of each other over both are
+     merged and refitted (a smaller step only adds a splice; Southpaw's smallest real step is 24 ms).
+     Two drifts meeting at a turning point are not merged.
+  6. *Pruning*: a segment whose own (mean) offset explains its stretch worse, by 0.05 mean
+     correlation in 4 s windows, than a neighbour's offset loses its probes and the partition runs
+     again. This removes levels locked onto repetitive music (Southpaw's credits, +379 ms).
+- A segment's slope comes from least squares, its offset from the weighted median of its probes
+  about that slope: a mean is pulled by the probes next to a step by a few ms, and the step is then
+  placed by the 1 ms envelope with that offset (the synthetic insert moved 0.75 s).
+- Sensitivity 0 is the robust single offset of the line fit (no drift), as `--linear` was.
+- Measured (Dec 2026, defaults): Southpaw gives its 7 known segments, offsets within 1.5 ms of the
+  table in `docs/testing.md`, median 0.39 ms, p95 5.1 ms; The Wild Robot 1; LOTR Fellowship 20
+  (38 with the old rule), two of them drifting (-82, -45 ppm); The Two Towers 10.
+- Boundaries: every confident probe, also those the support filter left out, narrows the search:
+  after the last that agrees with the line before, before the first that agrees with the line
+  after, widened by half a probe window (a probe is a window centre). The Two Towers' credits
+  step moved from 13086 s to 13433 s, between its last old (13347 s) and first new probe (13487 s).
+- `resegment` makes the segments again from an analysis' probes (envelopes from the cache) with
+  other segment settings: the GUI and TUI redraw a moment after the slider moves.
 - Step placement: between the last probe of one level and the first of the next, a 4 s window slides
   in 0.25 s steps; at each position the correlation under the old and new offset is compared and the
   split maximising "old fits before, new fits after" wins; a second pass with 1 s windows at 20 ms
@@ -130,6 +176,21 @@ mux:       ffmpeg -copyts (or mkvmerge): target video, kept audio, added audio, 
   to `atempo`.
 - The router places samples on the target timeline and stops at the target's duration. It also
   renders any window of the timeline from a seeked source (`mux::Window`), which previews use.
+- A drifting segment reads the stretched donor at fractional positions `n - offset(n)` through a
+  16-tap Kaiser-windowed sinc (1024 phases, flat to about 21 kHz at 48 kHz); constant segments keep
+  whole-frame copies. Subtitles get the same line per run (`TS * scale + offset`).
+- **Encoder priming**: lossy encoders put priming in front of the sound (AAC 1024 samples,
+  AC3/E-AC3 256, Opus 312) and signal it in Matroska (first block before 0, `initial_padding`).
+  The router writes from target frame 0 and leaves the priming to the player. Measured Dec 2026 with
+  a click at a known sample: ffmpeg 9.1 drops signalled priming (sound on time); ffmpeg 8.0 keeps
+  it (AAC 21.3 ms late, AC3/E-AC3 5.3 ms, Opus 7.2 ms); MP4 edit lists are honoured by both; a
+  file whose priming is not signalled (mkvmerge from MP4, ffmpeg copy from MP4) plays late with
+  both, so that is the file itself. Every decode driftless runs starts with `decode::lead_filter`,
+  which trims the priming when the installed ffmpeg keeps it (`Tools::keeps_matroska_priming`
+  encodes and decodes a click once per process; `AudioStream::priming`), so analysis, rendering and
+  verification hear a file as a player that honours the signal does, with any ffmpeg version. Until
+  Dec 2026 the router started that many frames early instead, which was right only for ffmpeg 8
+  and older: with ffmpeg 9 an AAC dub came out 21.3 ms late and failed verification.
 - Gaps are filled with the target's reference track (a third ffmpeg decodes it onto the dub's
   layout and rate), level-matched per gap: the median dub/original level difference of the probes
   within 2 minutes of the gap (the film-wide median when fewer than three are confident), with 40 ms
@@ -157,7 +218,7 @@ mux:       ffmpeg -copyts (or mkvmerge): target video, kept audio, added audio, 
 
 Every added audio track is decoded like any other track (container time, so a lost delay shows
 up) and probed against the target's reference track with speed 1 and offset 0, every 10 s.
-Pass requires all of:
+It uses both features like the analysis. Pass requires all of:
 
 - audio and subtitle track counts as planned, video stream identical (codec, size, fps), every
   added track's language tag as planned, duration within 2 s of the target;
@@ -165,10 +226,20 @@ Pass requires all of:
   file positions; every packet of an added audio track must be within 2 s of the video packet
   before it in the file (players read sequentially; audio far from its picture makes some TVs stall).
   Measured: 0.34 s (Southpaw) and 0.27 s (The Wild Robot) with ffmpeg;
-- per added audio track: at least 20 (and 25 % of) probes confident; >= 90 % of confident probes
-  within the threshold (default 40 ms) and the median within half of it.
+- per added audio track: at least 20 probes confident, found in at least 75 % of the film's
+  10-minute stretches; >= 90 % of confident probes within the threshold (default 40 ms) and the
+  median within half of it. Coverage, not a share of all probes: The Two Towers (different mixes)
+  had 210 of 1412 confident (15 %), in all 24 stretches, 95 % of them within 40 ms; 300 probes all
+  inside the end credits would not be measurable.
 
 With a nudge the expected offset is the donor's nudge, not 0. `--integrity` adds a packet-hash
 comparison of every kept target stream (target vs output).
 
-On failure the partial output is deleted (or kept as `*.FAILED.mkv` with `--keep-failed`).
+A track with fewer confident probes than that is *not measurable*: the releases share too little
+sound to judge it. When every other check passes and no measured track fails, the verdict is
+**unverified** (not fail): the output is kept under its name, with a warning to check it by ear
+(exit code 3, batch status `UNVERIFIED`). `verdict` in the JSON is `pass`, `unverified` or `fail`;
+`pass` stays true only for `pass`.
+
+On failure the partial output is deleted (or kept as `*.FAILED.mkv` with `--keep-failed`, or the
+GUI's and TUI's "keep a failed output" setting).

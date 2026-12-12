@@ -26,9 +26,14 @@ fails the check is not kept.
 - **Measures instead of trusting metadata.** Finds the offset on its own, with no manual
   pre-alignment, and decides the speed (exact ratios such as 24/25 or 1001/1000) from the audio, not
   from frame-rate flags that are sometimes wrong.
-- **Handles edit differences.** Splits the film into constant-offset segments where the releases
-  differ by cuts or added scenes, places a cut scene by comparing the pictures, and fills stretches
-  without dub with the original audio, level-matched.
+- **Handles edit differences and drift.** Splits the film into segments where the releases differ
+  by cuts or added scenes, follows a dub that drifts slowly against the picture, places a cut scene
+  by comparing the pictures, and fills stretches without dub with the original audio, level-matched.
+  A sensitivity slider (from one offset to every change) and a few advanced settings decide how
+  eagerly it splits.
+- **Hears past different mixes.** Where the two mixes differ (a remix against an older stereo
+  track), it also measures on left minus right, which cancels the dialogue and keeps the shared
+  music and effects.
 - **Never touches the video.** The picture and every kept track are stream-copied; the dub is copied
   untouched when nothing has to change, otherwise stretched by an exact ratio, placed sample-exactly
   and encoded (FLAC by default).

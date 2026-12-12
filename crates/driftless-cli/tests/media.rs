@@ -88,7 +88,8 @@ fn synthetic_cut_and_insert_are_found() {
     assert!(g0 <= 1809.3 && g1 >= 1829.0, "gap {g0}-{g1}");
     let segs = a["segments"].as_array().unwrap();
     let step = segs.iter().find(|s| (s["start"].as_f64().unwrap() - 4007.06).abs() < 0.5);
-    assert!(step.is_some(), "insert step near 4007 s not found");
+    let starts: Vec<f64> = segs.iter().map(|s| s["start"].as_f64().unwrap()).collect();
+    assert!(step.is_some(), "insert step near 4007 s not found: segments start at {starts:?}");
 }
 
 #[test]

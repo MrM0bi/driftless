@@ -4,7 +4,7 @@
 
 use crate::analyze::{self, Analysis, AnalyzeOptions};
 use crate::pipeline::{self, MuxOptions};
-use crate::verify::Verification;
+use crate::verify::{Verdict, Verification};
 use crate::{MediaInfo, Plan, PlanOptions, Progress, Tools, probe, report};
 use anyhow::Result;
 use serde::Serialize;
@@ -306,6 +306,8 @@ pub enum Status {
     Skip,
     WouldMux,
     Pass,
+    /// Written, but the sync of a track could not be measured.
+    Unverified,
     Fail,
     Error,
 }
@@ -318,6 +320,7 @@ impl Status {
             Status::Skip => "skip",
             Status::WouldMux => "would mux",
             Status::Pass => "PASS",
+            Status::Unverified => "UNVERIFIED",
             Status::Fail => "FAIL",
             Status::Error => "error",
         }
@@ -426,21 +429,38 @@ pub fn run_pair(tools: &Tools, pair: &Pair, o: &RunOptions, p: &dyn Progress) ->
         .verification
         .tracks
         .iter()
-        .map(|x| format!("{} median {:.1} ms", x.label, x.stats.median_abs_ms))
+        .map(|x| {
+            if x.measured {
+                format!("{} median {:.1} ms", x.label, x.stats.median_abs_ms)
+            } else {
+                format!("{} not measurable", x.label)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    let status = if r.pass { Status::Pass } else { Status::Fail };
+    let status = match r.verdict {
+        Verdict::Pass => Status::Pass,
+        Verdict::Unverified => Status::Unverified,
+        Verdict::Fail => Status::Fail,
+    };
     let measured = Measured { duration: t.duration, analyses, verification: r.verification };
     Ok(Outcome { output: r.file, measured: Some(std::sync::Arc::new(measured)), ..Outcome::new(status, detail) })
 }
 
-/// 2 if any pair failed verification, 1 if any errored, else 0.
+/// 2 if any pair failed verification, else 1 if any errored, else 3 if any is unverified, else 0.
 pub fn exit_code(statuses: impl IntoIterator<Item = Status>) -> i32 {
-    statuses.into_iter().fold(0, |c, s| match s {
-        Status::Fail => c.max(2),
-        Status::Error => c.max(1),
-        _ => c,
-    })
+    let rank = |s: Status| match s {
+        Status::Fail => 3,
+        Status::Error => 2,
+        Status::Unverified => 1,
+        _ => 0,
+    };
+    match statuses.into_iter().map(rank).max().unwrap_or(0) {
+        3 => 2,
+        2 => 1,
+        1 => 3,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +472,9 @@ mod tests {
         assert_eq!(exit_code([Status::Pass, Status::Skip, Status::Unpaired]), 0);
         assert_eq!(exit_code([Status::Error, Status::Pass]), 1);
         assert_eq!(exit_code([Status::Error, Status::Fail]), 2);
+        assert_eq!(exit_code([Status::Unverified, Status::Pass]), 3);
+        assert_eq!(exit_code([Status::Unverified, Status::Error]), 1);
+        assert_eq!(exit_code([Status::Unverified, Status::Fail]), 2);
     }
 
     fn paths(v: &[&str]) -> Vec<PathBuf> {

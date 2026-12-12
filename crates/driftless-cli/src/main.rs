@@ -3,13 +3,15 @@
 mod mcp;
 mod tui;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use driftless_core::analyze::{self, AnalyzeOptions};
+use driftless_core::fit::DriftMode;
 use driftless_core::pipeline::{self, MuxOptions};
 use driftless_core::plan::{
     ALL_TRACKS, DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source, TrackId, TrackNames, parse_list,
 };
+use driftless_core::verify::Verdict;
 use driftless_core::{Analysis, Codec, Event, MediaInfo, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
 use driftless_core::{report, verify};
 use serde_json::json;
@@ -153,10 +155,30 @@ struct AnalysisOpts {
     /// Seconds between fine probes.
     #[arg(long, default_value_t = 10.0)]
     step: f64,
+    /// Length of a fine probe's window (seconds).
+    #[arg(long, default_value_t = 15.0)]
+    window: f64,
     /// Do not read or write the envelope cache.
     #[arg(long)]
     no_cache: bool,
-    /// Use one offset per donor even when edit steps were detected.
+    /// How eagerly the offset is split into segments: 0 = one offset for the whole film, 0.5 = default,
+    /// 1 = follow every change the measurements show. `0.3` for every donor or `D2=0.3`.
+    #[arg(long, value_name = "[Dn=]0..1")]
+    sensitivity: Vec<String>,
+    /// Drift (an offset that changes slowly) inside a segment: auto (where it clearly fits), off, on.
+    /// `off` for every donor or `D2=off`.
+    #[arg(long, value_name = "[Dn=]auto|off|on")]
+    drift: Vec<String>,
+    /// Fewest measurements a segment needs.
+    #[arg(long, default_value_t = 3)]
+    min_segment_probes: usize,
+    /// Shortest segment (seconds).
+    #[arg(long, default_value_t = 30.0)]
+    min_segment_length: f64,
+    /// Correlation a measurement needs to count (0..1).
+    #[arg(long, default_value_t = 0.25)]
+    min_confidence: f64,
+    /// One offset per donor (same as --sensitivity 0).
     #[arg(long)]
     linear: bool,
 }
@@ -409,18 +431,70 @@ fn main() {
     }
 }
 
-fn analyze_opts(c: &AnalysisOpts, t: &TrackOpts, donor: usize) -> AnalyzeOptions {
+fn analyze_opts(c: &AnalysisOpts, t: &TrackOpts, donor: usize) -> Result<AnalyzeOptions> {
     // The first added audio track of this donor is the one edit steps are cut quietly for.
     let dub = t.add.iter().find(|x| x.source == Source::Donor(donor) && x.kind == Kind::Audio).map(|x| x.order);
-    AnalyzeOptions {
+    let mut seg = analyze::SegmentOptions {
+        min_probes: c.min_segment_probes.max(1),
+        min_length: c.min_segment_length.max(0.0),
+        ..Default::default()
+    };
+    if c.linear {
+        seg.sensitivity = 0.0;
+    }
+    if let Some(v) = per_donor(&c.sensitivity, donor, "--sensitivity")? {
+        seg.sensitivity = v
+            .parse::<f64>()
+            .ok()
+            .filter(|x| (0.0..=1.0).contains(x))
+            .with_context(|| format!("--sensitivity {v}: a number from 0 to 1"))?;
+    }
+    if let Some(v) = per_donor(&c.drift, donor, "--drift")? {
+        seg.drift = match v.to_ascii_lowercase().as_str() {
+            "auto" => DriftMode::Auto,
+            "off" => DriftMode::Off,
+            "on" => DriftMode::On,
+            _ => bail!("--drift {v}: auto, off or on"),
+        };
+    }
+    if !(0.0..=1.0).contains(&c.min_confidence) {
+        bail!("--min-confidence {}: a correlation from 0 to 1", c.min_confidence);
+    }
+    if c.step < 1.0 || c.window < 2.0 {
+        bail!("--step needs at least 1 s and --window at least 2 s");
+    }
+    Ok(AnalyzeOptions {
         target_track: c.target_track,
         dub_track: dub,
         ref_track: c.ref_track,
         force_speed: c.speed,
         probe_step: c.step,
+        probe_window: c.window,
+        min_r: c.min_confidence,
+        seg,
         cache_dir: if c.no_cache { None } else { decode::default_cache_dir() },
         ..AnalyzeOptions::default()
+    })
+}
+
+/// The value for donor `i` (0-based) from `value` / `Dn=value` entries; a keyed entry wins.
+fn per_donor<'a>(entries: &'a [String], i: usize, flag: &str) -> Result<Option<&'a str>> {
+    let mut plain = None;
+    let mut mine = None;
+    for e in entries {
+        match keyed(e) {
+            (None, v) => plain = Some(v),
+            (Some(k), v) => {
+                let n = k.trim_start_matches(['D', 'd']).parse::<usize>().ok().filter(|n| *n >= 1);
+                match n {
+                    Some(n) if n == i + 1 => mine = Some(v),
+                    Some(_) => {}
+                    None => bail!("{flag} {e}: expected a value or Dn=value"),
+                }
+            }
+        }
     }
+    Ok(mine.or(plain))
 }
 
 /// `value` or `KEY=value`; returns (key, value).
@@ -431,7 +505,7 @@ fn keyed(s: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) -> Result<PlanOptions> {
+fn plan_opts(n_donors: usize, t: &TrackOpts, tools: &Tools) -> Result<PlanOptions> {
     let mut donors: Vec<DonorOptions> = (0..n_donors)
         .map(|i| {
             let mine: Vec<&TrackId> = t.add.iter().filter(|x| x.source == Source::Donor(i)).collect();
@@ -445,7 +519,7 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
                 names: vec![],
                 nudge: 0.0,
                 segment_nudges: vec![],
-                linear: c.linear,
+                linear: false,
             }
         })
         .collect();
@@ -570,7 +644,7 @@ fn analyze_all(
         if donors.len() > 1 {
             term.stage(&format!("donor {} of {}: {}", i + 1, donors.len(), d.name()));
         }
-        let a = analyze::analyze(tools, &t, &d, &analyze_opts(an, tr, i), term.progress())?;
+        let a = analyze::analyze(tools, &t, &d, &analyze_opts(an, tr, i)?, term.progress())?;
         out.push((a, d));
     }
     Ok((t, out))
@@ -608,7 +682,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
         Cmd::Analyze { common, track, json } => {
             let (t, donors) = analyze_all(&tools, &common.target, &common.donors, &common.an, &track, term)?;
             term.done();
-            let plan = build_plan(&t, &donors, plan_opts(common.donors.len(), &common.an, &track, &tools)?)?;
+            let plan = build_plan(&t, &donors, plan_opts(common.donors.len(), &track, &tools)?)?;
             let probes: Vec<MediaInfo> = donors.iter().map(|d| d.1.clone()).collect();
             if json {
                 let analyses: Vec<&Analysis> = donors.iter().map(|d| &d.0).collect();
@@ -620,7 +694,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
             Ok(0)
         }
         Cmd::Mux { common, track, out } => {
-            let popts = plan_opts(common.donors.len(), &common.an, &track, &tools)?;
+            let popts = plan_opts(common.donors.len(), &track, &tools)?;
             // Fail on an existing output before spending minutes on analysis.
             if let Some(o) = &popts.output {
                 if o.exists() && !out.force {
@@ -650,12 +724,16 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
                 let body = json!({ "analyses": analyses, "plan": plan, "verification": r.verification });
                 std::fs::write(path, serde_json::to_string_pretty(&body)?)?;
             }
-            match (&r.file, r.pass) {
-                (Some(f), true) => term.line(&format!("\nPASS  wrote {}", f.display())),
-                (Some(f), false) => term.line(&format!("\nFAIL  verification failed; kept {}", f.display())),
+            match (&r.file, r.verdict) {
+                (Some(f), Verdict::Pass) => term.line(&format!("\nPASS  wrote {}", f.display())),
+                (Some(f), Verdict::Unverified) => term.line(&format!(
+                    "\nUNVERIFIED  wrote {}; the sync of a track could not be measured, check it by ear",
+                    f.display()
+                )),
+                (Some(f), Verdict::Fail) => term.line(&format!("\nFAIL  verification failed; kept {}", f.display())),
                 (None, _) => term.line("\nFAIL  verification failed; output removed (use --keep-failed to keep it)"),
             }
-            Ok(if r.pass { 0 } else { 2 })
+            Ok(r.verdict.exit_code())
         }
         Cmd::Verify { output, target, track, target_track, expect_ms, threshold_ms, json } => {
             let t = probe(&tools, &target)?;
@@ -689,9 +767,9 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
                 term.line(&serde_json::to_string_pretty(&v)?);
             } else {
                 term.line(&report::verification_lines(&v).join("\n"));
-                term.line(&format!("\n{}", if v.pass { "PASS" } else { "FAIL" }));
+                term.line(&format!("\n{}", v.verdict.word()));
             }
-            Ok(if v.pass { 0 } else { 2 })
+            Ok(v.verdict.exit_code())
         }
         Cmd::Batch { targets, donor_dirs, out_dir, dry_run, an, track, out } => {
             batch(&tools, &targets, &donor_dirs, out_dir.as_deref(), dry_run, &an, &track, &out, term)
@@ -722,8 +800,8 @@ fn batch(
     let (pairs, unpaired) = batch::pair(&t_files, &d_files);
     let opts = RunOptions {
         // The dub track per donor comes from the plan options (`--add`).
-        analyze: analyze_opts(an, track, usize::MAX),
-        plan: plan_opts(donor_dirs.len(), an, track, tools)?,
+        analyze: analyze_opts(an, track, usize::MAX)?,
+        plan: plan_opts(donor_dirs.len(), track, tools)?,
         mux: MuxOptions {
             threshold_ms: out.threshold_ms,
             keep_failed: out.keep_failed,
@@ -765,6 +843,15 @@ fn batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_donor_values() {
+        let v: Vec<String> = ["0.4", "D2=0.8"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(per_donor(&v, 0, "--x").unwrap(), Some("0.4"));
+        assert_eq!(per_donor(&v, 1, "--x").unwrap(), Some("0.8"));
+        assert_eq!(per_donor(&[], 0, "--x").unwrap(), None);
+        assert!(per_donor(&["Dx=1".to_string()], 0, "--x").is_err());
+    }
 
     fn expand(a: &[&str]) -> Vec<String> {
         with_default_command(a.iter().map(|s| (*s).into()).collect())

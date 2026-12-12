@@ -647,12 +647,22 @@ fn offsets(app: &App, p: &egui::Painter, m: &Map, r: Rect, _dur: f64) {
     }
     // Planned levels, each labelled with its drift.
     let dc = theme::donor(i);
-    for (s0, s1, v) in &levels {
-        let (a, b) = (m.x(*s0).max(lane.left()), m.x(*s1).min(lane.right()));
+    for &(s0, s1, v0, v1) in &levels {
+        // Under half a millisecond reads as 0, not "-0".
+        let zero = |v: f64| if v.abs() < 0.5 { 0.0 } else { v };
+        let (v0, v1) = (zero(v0), zero(v1));
+        let (a, b) = (m.x(s0).max(lane.left()), m.x(s1).min(lane.right()));
         if b <= a {
             continue;
         }
-        let txt = if v.abs() >= 1000.0 { format!("{:+.1} s", v / 1000.0) } else { format!("{v:+.0} ms") };
+        // The line's value at screen x (drifting segments slope).
+        let at = |x: f32| v0 + (v1 - v0) * ((x - m.x(s0)) / (m.x(s1) - m.x(s0)).max(1e-3)) as f64;
+        let v = &((v0 + v1) / 2.0);
+        let txt = if v0 == v1 {
+            if v.abs() >= 1000.0 { format!("{:+.1} s", v / 1000.0) } else { format!("{v:+.0} ms") }
+        } else {
+            format!("{v0:+.0} to {v1:+.0} ms")
+        };
         if *v > hi || *v < lo {
             let edge = if *v > hi { lane.top() } else { lane.bottom() };
             pc.line_segment([pos2(a, edge), pos2(b, edge)], Stroke::new(2.0_f32, dc.gamma_multiply(0.5)));
@@ -666,13 +676,13 @@ fn offsets(app: &App, p: &egui::Painter, m: &Map, r: Rect, _dur: f64) {
                 );
             }
         } else {
-            let yy = y(*v);
+            let (ya, yb) = (y(at(a).clamp(lo, hi)), y(at(b).clamp(lo, hi)));
             pc.line_segment(
-                [pos2(a, yy), pos2(b, yy)],
+                [pos2(a, ya), pos2(b, yb)],
                 Stroke::new(2.0_f32, if after.is_empty() { dc } else { dc.gamma_multiply(0.6) }),
             );
             if b - a > 56.0 {
-                pc.text(pos2(a + 4.0, yy - 8.0), Align2::LEFT_CENTER, txt, FontId::proportional(10.5), dc);
+                pc.text(pos2(a + 4.0, ya.min(yb) - 8.0), Align2::LEFT_CENTER, txt, FontId::proportional(10.5), dc);
             }
         }
     }

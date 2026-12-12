@@ -26,7 +26,7 @@ driftless adds a dub (audio or subtitles) from another release of a film (the do
 release, in sync, without re-encoding the video, and verifies the result. Typical flow: find_media \
 in the folder, probe the files (tracks, languages, codecs), analyze TARGET + DONOR(s) to see speed, \
 offsets, segments and the plan, then mux (it analyzes again, writes the output and verifies it; \
-PASS keeps the file, FAIL deletes it). analyze, mux, verify and batch return a job_id: call \
+PASS and UNVERIFIED (sync not measurable) keep the file, FAIL deletes it). analyze, mux, verify and batch return a job_id: call \
 job_status with wait_seconds (up to 60) until status is no longer running. Options are the CLI \
 flags without dashes (codec, add, lang, title, output, force, nudge_ms...). Use absolute paths. \
 Outputs are as large as the target (8-16 GB): write them where there is room, never overwrite \
@@ -114,6 +114,7 @@ impl Job {
             v["meaning"] = json!(match c {
                 0 => "success (mux/verify: verification passed)",
                 2 => "verification failed",
+                3 => "written but unverified: a track's sync could not be measured (check it by ear)",
                 130 => "cancelled",
                 _ => "error",
             });
@@ -376,7 +377,7 @@ fn tool_list() -> Value {
             "additionalProperties": true,
         })
     };
-    let mux_opts = "Analysis: target_track, ref_track, speed (\"1001/1000\"), linear, no_cache. Tracks: output \
+    let mux_opts = "Analysis: target_track, ref_track, speed (\"1001/1000\"), sensitivity (\"0.5\" or [\"D2=0.3\"], 0 = one offset), drift (auto|off|on), min_segment_probes, min_segment_length, min_confidence, step, window, linear, no_cache. Tracks: output \
         (absolute .mkv path; default <target>.<langs>.mkv next to the target), add ([\"D1:a0\",\"D2:s1\"]: exactly \
         these donor tracks; default: per donor the first audio language the target lacks), keep_audio / keep_subs \
         (\"all\", \"none\", \"0,2\"), lang ([\"ger\"] or [\"D1:a0=ger\",\"T:a0=eng\"]), title (same forms), codec \
@@ -438,7 +439,7 @@ fn tool_list() -> Value {
             "title": "Mux and verify",
             "description": "Start a job that analyzes, writes the target with the donor tracks added (video copied, \
                 not re-encoded) and verifies the result (track counts, tags, interleaving, sync along the whole \
-                film). PASS keeps the file; FAIL deletes it unless keep_failed. Several minutes; the output is \
+                film). PASS keeps the file; UNVERIFIED (a track's sync not measurable) keeps it too; FAIL deletes it unless keep_failed. Several minutes; the output is \
                 about as large as the target. Fails when the output exists, unless force. Returns a job_id.",
             "inputSchema": {
                 "type": "object",

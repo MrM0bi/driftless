@@ -11,10 +11,12 @@ mod theme;
 
 use anyhow::Result;
 use driftless_core::Tools;
+use driftless_core::analyze::SegmentOptions;
+use driftless_core::fit::DriftMode;
 use driftless_core::lang;
 use driftless_core::plan::Kind;
 use driftless_core::session::{self, DefaultPick, Mode, Session, Settings, Step, Update};
-use panel::{Act, Item, Row};
+use panel::{Act, Adv, Item, Row};
 use picker::{Picker, Purpose};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent,
@@ -117,6 +119,8 @@ pub struct App {
     /// Donors whose segment list is open in the analysis step.
     pub expanded: Vec<usize>,
     pub more_options: bool,
+    /// The analysis settings card is open.
+    pub analysis_open: bool,
     pub show_checks: bool,
     pub popup: Option<Popup>,
     pub edit: Option<Edit>,
@@ -201,6 +205,7 @@ impl App {
             nudge_segment: false,
             expanded: vec![],
             more_options: false,
+            analysis_open: false,
             show_checks: false,
             popup: None,
             edit: None,
@@ -591,9 +596,11 @@ impl App {
         match it {
             Item::File(_) => self.toast("Del removes this file"),
             Item::Track(..)
-            | Item::Linear(_)
+            | Item::Drift(_)
+            | Item::AnalysisSettings
             | Item::Fill
             | Item::Strict
+            | Item::KeepFailed
             | Item::DropChapters
             | Item::DropAttachments => self.toggle(it),
             Item::AddFile => {
@@ -675,13 +682,26 @@ impl App {
                     *v = !*v;
                 }
             }
-            Item::Linear(i) => {
-                if let Some(d) = self.s.donors.get_mut(i) {
-                    d.linear = !d.linear;
-                }
+            Item::Drift(i) => {
+                let mut seg = match i {
+                    Some(i) => self.s.donor_seg(i),
+                    None => self.s.settings.analysis.seg,
+                };
+                seg.drift = match seg.drift {
+                    DriftMode::Auto => DriftMode::Off,
+                    DriftMode::Off => DriftMode::On,
+                    DriftMode::On => DriftMode::Auto,
+                };
+                self.set_seg(i, Some(seg));
+                replan = false;
+            }
+            Item::AnalysisSettings => {
+                self.analysis_open = !self.analysis_open;
+                replan = false;
             }
             Item::Fill => self.s.settings.fill = !self.s.settings.fill,
             Item::Strict => self.s.settings.strict_interleave = !self.s.settings.strict_interleave,
+            Item::KeepFailed => self.s.settings.keep_failed = !self.s.settings.keep_failed,
             Item::DropChapters => self.s.drop_chapters = !self.s.drop_chapters,
             Item::DropAttachments => self.s.drop_attachments = !self.s.drop_attachments,
             Item::Codec => {
@@ -987,6 +1007,9 @@ impl App {
                     _ => Some(10.0),
                 };
                 match item {
+                    Some(it @ (Item::Sensitivity(_) | Item::Advanced(_))) if !self.s.busy() => {
+                        self.adjust_analysis(it, ms.map(|m: f64| m.signum()));
+                    }
                     Some(Item::Threshold) if !self.s.busy() => {
                         let t = &mut self.s.settings.threshold_ms;
                         *t = match ms {
@@ -1011,6 +1034,68 @@ impl App {
                     self.s.focus_donor = ds[(k + 1) % ds.len()];
                 } else if let Some(&i) = ds.first() {
                     self.s.focus_donor = i;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Set segment settings: donor `i`'s own (`None` value: follow the defaults) or the defaults.
+    fn set_seg(&mut self, i: Option<usize>, seg: Option<SegmentOptions>) {
+        match i {
+            Some(i) => self.s.set_donor_seg(i, seg),
+            None => {
+                let mut a = self.s.settings.analysis;
+                a.seg = seg.unwrap_or_default();
+                self.s.set_analysis_settings(a);
+            }
+        }
+    }
+
+    /// `- +` (`dir` -1 / +1) or `0` (`None`, reset) on a sensitivity or advanced row.
+    fn adjust_analysis(&mut self, it: Item, dir: Option<f64>) {
+        match it {
+            Item::Sensitivity(i) => {
+                let seg = dir.map(|d| {
+                    let mut seg = i.map_or(self.s.settings.analysis.seg, |i| self.s.donor_seg(i));
+                    seg.sensitivity = ((seg.sensitivity + 0.05 * d) * 20.0).round().clamp(0.0, 20.0) / 20.0;
+                    seg
+                });
+                match (i, seg) {
+                    // 0 on a donor: back to the defaults; on the defaults: the default sensitivity.
+                    (Some(i), s) => self.set_seg(Some(i), s),
+                    (None, Some(s)) => self.set_seg(None, Some(s)),
+                    (None, None) => {
+                        let mut s = self.s.settings.analysis.seg;
+                        s.sensitivity = SegmentOptions::default().sensitivity;
+                        self.set_seg(None, Some(s));
+                    }
+                }
+            }
+            Item::Advanced(k) => {
+                let mut a = self.s.settings.analysis;
+                let def = session::AnalysisSettings::default();
+                match (k, dir) {
+                    (Adv::MinProbes, Some(d)) => {
+                        a.seg.min_probes = (a.seg.min_probes as f64 + d).clamp(1.0, 50.0) as usize
+                    }
+                    (Adv::MinProbes, None) => a.seg.min_probes = def.seg.min_probes,
+                    (Adv::MinLength, Some(d)) => a.seg.min_length = (a.seg.min_length + 10.0 * d).clamp(0.0, 1800.0),
+                    (Adv::MinLength, None) => a.seg.min_length = def.seg.min_length,
+                    (Adv::MinConfidence, Some(d)) => {
+                        a.min_confidence = ((a.min_confidence + 0.05 * d) * 20.0).round().clamp(1.0, 18.0) / 20.0
+                    }
+                    (Adv::MinConfidence, None) => a.min_confidence = def.min_confidence,
+                    (Adv::ProbeStep, Some(d)) => a.probe_step = (a.probe_step + d).clamp(2.0, 60.0),
+                    (Adv::ProbeStep, None) => a.probe_step = def.probe_step,
+                    (Adv::ProbeWindow, Some(d)) => a.probe_window = (a.probe_window + d).clamp(4.0, 60.0),
+                    (Adv::ProbeWindow, None) => a.probe_window = def.probe_window,
+                }
+                let new_analysis =
+                    a.probes_differ(&self.s.settings.analysis) && self.s.donors.iter().any(|d| d.analysis.is_some());
+                self.s.set_analysis_settings(a);
+                if new_analysis {
+                    self.toast("the measurements changed: analyze again (F5)");
                 }
             }
             _ => {}

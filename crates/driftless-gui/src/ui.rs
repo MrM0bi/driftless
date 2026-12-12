@@ -6,6 +6,7 @@ use crate::player::CompareMode;
 use crate::theme::{self, icon};
 use driftless_core::Codec;
 use driftless_core::report::hms;
+use driftless_core::verify::Verdict;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 
 pub fn codec_word(c: Codec) -> &'static str {
@@ -272,10 +273,18 @@ fn status(ui: &mut egui::Ui, app: &App) {
             parts.push((format!("{n} pair{} · {done} done", if n == 1 { "" } else { "s" }), theme::MUTED));
         }
     } else if let Some(r) = &app.result {
-        let medians: Vec<String> =
-            r.verification.tracks.iter().map(|t| format!("{:.1} ms", t.stats.median_abs_ms)).collect();
-        let (word, c) = if r.pass { ("PASS", theme::GOOD) } else { ("FAIL", theme::BAD) };
-        parts.push((word.to_string(), c));
+        let medians: Vec<String> = r
+            .verification
+            .tracks
+            .iter()
+            .map(|t| if t.measured { format!("{:.1} ms", t.stats.median_abs_ms) } else { "not measurable".into() })
+            .collect();
+        let c = match r.verdict {
+            Verdict::Pass => theme::GOOD,
+            Verdict::Unverified => theme::WARN,
+            Verdict::Fail => theme::BAD,
+        };
+        parts.push((r.verdict.word().to_string(), c));
         if !medians.is_empty() {
             parts.push((format!("median {}", medians.join(" / ")), theme::TEXT_2));
         }
@@ -502,14 +511,13 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
         dub.as_deref().and_then(|l| l.rsplit("· D").next()).and_then(|d| d.parse::<usize>().ok()).map(|n| n - 1);
     let segment = donor.and_then(|i| {
         let a = app.donors.get(i)?.analysis.as_ref()?;
-        if a.segments.len() < 2 || app.donors[i].linear {
+        if a.segments.len() < 2 {
             return None;
         }
         Some(a.segments.iter().rposition(|s| s.start <= pos).unwrap_or(0))
     });
     let mut nudge_changed = false;
 
-    let strip = ui.available_width();
     ui.horizontal(|ui| {
         // As tall as the play button: a smaller row grows only once that button is placed, after
         // the first button was already centred on the smaller height.
@@ -517,7 +525,7 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
         // Left: transport.
         // One row, everything on the same centre line (no nested enabled scopes: they break the
         // row's vertical centring).
-        let left = ui.horizontal_centered(|ui| {
+        ui.horizontal_centered(|ui| {
             if theme::round_button(ui, 34.0, None, ready, "Previous spot to check", |p, r, c| icon::mark_step(p, r, c, -1.0))
                 .clicked()
             {
@@ -538,7 +546,7 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(format!("{} / {}", hms(pos), hms(app.duration()))).monospace().color(theme::TEXT_2))
-                .on_hover_text("← → jump 5 s · , . one frame · Space play/pause");
+                .on_hover_text("Left/Right arrow jump 5 s · , . one frame · Space play/pause");
             ui.add_space(4.0);
             let sources = app.compare_sources();
             let pair = app.compare_pair();
@@ -593,10 +601,12 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
                 app.compare_pick = Some(p2);
             }
         });
-        let left_w = left.response.rect.width();
         // Right: tracks in output order, then A/B apart.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let right = ui.horizontal(|ui| {
+            // The full row height, so the pills centre on the same line as the transport (a plain
+            // `horizontal` is only as tall as a default widget and centres within that).
+            let full = vec2(ui.available_width(), ui.available_height());
+            ui.allocate_ui_with_layout(full, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ab_on = listen.alternate;
                 // Same pill frame and height as the track switcher, so both share one baseline.
                 let enabled = labels.len() > 1;
@@ -623,19 +633,21 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
                     new_listen = Some(crate::player::Listen { track: k, alternate: listen.alternate });
                 });
             });
-            let right_w = right.response.rect.width();
             // Centre: nudge of the dub's donor (whole dub or the segment under the playhead).
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let room = strip - left_w - right_w - 24.0;
-                // Three widths: label + scope + steppers, the scope without the label, steppers only.
+                // The real gap between the transport and the tracks (the item spacing keeps it clear
+                // of both).
+                let room = ui.available_width();
+                // Three widths (as drawn): label + scope + steppers, the scope without the label,
+                // steppers only.
                 // Below that the nudge lives in the analysis panel alone.
                 let (want, label, scope_w) = match room {
-                    r if r >= 330.0 => (330.0, true, 100.0),
-                    r if r >= 240.0 => (240.0, false, 78.0),
-                    r if r >= 150.0 => (150.0, false, 0.0),
+                    r if r >= 346.0 => (346.0, true, 100.0),
+                    r if r >= 250.0 => (250.0, false, 78.0),
+                    r if r >= 162.0 => (162.0, false, 0.0),
                     _ => return,
                 };
-                ui.add_space(((room - want) / 2.0).max(8.0));
+                ui.add_space(((room - want) / 2.0).max(0.0));
                 let Some(i) = donor.filter(|i| *i < app.donors.len()) else {
                     if label {
                         ui.label(RichText::new("Nudge appears with a dub").color(theme::FAINT));
@@ -672,7 +684,8 @@ fn player(ui: &mut egui::Ui, app: &mut App) {
                         }
                         _ => &mut d.nudge_ms,
                     };
-                    let step = |t: &str| egui::Button::new(RichText::new(t).size(13.5)).min_size(vec2(40.0, 30.0));
+                    let step_w = if scope_w > 0.0 { 40.0 } else { 34.0 };
+                    let step = |t: &str| egui::Button::new(RichText::new(t).size(13.5)).min_size(vec2(step_w, 30.0));
                     if ui.add(step("−10")).on_hover_text("10 ms earlier").clicked() {
                         *value -= 10.0;
                         nudge_changed = true;

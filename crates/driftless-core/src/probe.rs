@@ -49,6 +49,12 @@ pub struct AudioStream {
     pub default: bool,
     /// Bits per second, from the stream or Matroska's `BPS` statistics tag (`None` when unknown).
     pub bit_rate: Option<u64>,
+    /// Encoder priming the file signals (samples; ffprobe's `initial_padding`).
+    pub initial_padding: u32,
+    /// Priming samples the installed ffmpeg leaves at the start of the decoded sound although a
+    /// player drops them (Matroska with ffmpeg 8 and older); every decode trims them, so analysis,
+    /// rendering and verification hear the file as a player does, whatever the ffmpeg version.
+    pub priming: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -117,7 +123,15 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo> {
     cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(path);
     let out = run_capture(&mut cmd)?;
     let v: Value = serde_json::from_slice(&out).context("ffprobe returned invalid JSON")?;
-    parse(path, &v)
+    let mut info = parse(path, &v)?;
+    if info.format.contains("matroska") {
+        for a in info.audio.iter_mut().filter(|a| a.initial_padding > 0) {
+            if tools.keeps_matroska_priming() {
+                a.priming = a.initial_padding;
+            }
+        }
+    }
+    Ok(info)
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -185,6 +199,8 @@ fn parse(path: &Path, v: &Value) -> Result<MediaInfo> {
                         .chain(["BPS", "BPS-eng"].iter().filter_map(|k| num(&tags, k)))
                         .find(|b| *b > 0.0)
                         .map(|b| b as u64),
+                    initial_padding: num(st, "initial_padding").unwrap_or(0.0).max(0.0) as u32,
+                    priming: 0,
                 });
             }
             Some("subtitle") => {

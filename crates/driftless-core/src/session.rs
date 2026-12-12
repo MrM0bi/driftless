@@ -3,12 +3,13 @@
 //! check. The GUI and the TUI keep only their own view state (player, timeline, focus) on top of it,
 //! so both offer the same choices with the same rules and wording.
 
-use crate::analyze::{self, Analysis, AnalyzeOptions, GapKind, Probe};
+use crate::analyze::{self, Analysis, AnalyzeOptions, GapKind, Probe, SegmentOptions};
 use crate::batch::{self, Match, Outcome, Pair, RunOptions, Status};
 use crate::pipeline::{self, MuxOptions, MuxResult};
 use crate::plan::{DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source as Src, TrackId, TrackNames};
 use crate::probe::MediaInfo;
 use crate::tools::Check;
+use crate::verify::Verdict;
 use crate::{Codec, Event, Plan, PlanOptions, Progress, Tools, decode, probe, report};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -184,7 +185,7 @@ pub fn outcome_drift(o: &Outcome, k: usize) -> Option<Drift> {
     let after = m.verification.tracks.get(k).map(|t| &t.probes[..]).unwrap_or(&[]);
     Some(Drift {
         before: a.probes.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
-        levels: a.segments.iter().map(|s| (s.start, s.end, (s.offset - a.offset) * 1000.0)).collect(),
+        levels: a.segments.iter().map(|s| level_line(s.start, s.end, a.offset, |t| s.at(t))).collect(),
         after: after.iter().filter(|x| x.confident).map(|x| (x.target_time, x.residual * 1000.0)).collect(),
     })
 }
@@ -200,7 +201,7 @@ pub fn drift_range(d: &Drift, with_levels: bool) -> (f64, f64) {
     let mut lo = ys[(ys.len() as f64 * 0.10) as usize].min(0.0);
     let mut hi = ys[((ys.len() as f64 * 0.90) as usize).min(ys.len() - 1)].max(0.0);
     if with_levels {
-        for v in d.levels.iter().map(|l| l.2).filter(|v| v.abs() < 1000.0) {
+        for v in d.levels.iter().flat_map(|l| [l.2, l.3]).filter(|v| v.abs() < 1000.0) {
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -230,6 +231,10 @@ pub struct Settings {
     pub fill: bool,
     /// ffmpeg -max_interleave_delta 0 on every mux.
     pub strict_interleave: bool,
+    /// Keep an output that failed verification as `*.FAILED.mkv` instead of deleting it.
+    pub keep_failed: bool,
+    /// How the analysis measures and splits (the defaults for every donor).
+    pub analysis: AnalysisSettings,
     /// Optional installation checks the user dismissed (by name); they are not shown again.
     pub hidden_checks: Vec<String>,
 }
@@ -243,8 +248,50 @@ impl Default for Settings {
             threshold_ms: 40.0,
             fill: true,
             strict_interleave: false,
+            keep_failed: false,
+            analysis: AnalysisSettings::default(),
             hidden_checks: vec![],
         }
+    }
+}
+
+/// Analysis settings: how segments are made (each donor may override them) and how the probes
+/// are measured (changing those needs a new analysis).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisSettings {
+    pub seg: SegmentOptions,
+    /// Correlation a probe needs to count.
+    pub min_confidence: f64,
+    /// Seconds between probes and the probe window.
+    pub probe_step: f64,
+    pub probe_window: f64,
+}
+
+impl Default for AnalysisSettings {
+    fn default() -> Self {
+        let o = AnalyzeOptions::default();
+        AnalysisSettings { seg: o.seg, min_confidence: o.min_r, probe_step: o.probe_step, probe_window: o.probe_window }
+    }
+}
+
+impl AnalysisSettings {
+    /// Analysis options with these probe settings and the segment settings `seg`.
+    pub fn options(&self, seg: SegmentOptions) -> AnalyzeOptions {
+        AnalyzeOptions {
+            seg,
+            min_r: self.min_confidence,
+            probe_step: self.probe_step,
+            probe_window: self.probe_window,
+            ..AnalyzeOptions::default()
+        }
+    }
+
+    /// The probe settings differ (a new analysis is needed).
+    pub fn probes_differ(&self, o: &AnalysisSettings) -> bool {
+        self.min_confidence != o.min_confidence
+            || self.probe_step != o.probe_step
+            || self.probe_window != o.probe_window
     }
 }
 
@@ -278,7 +325,8 @@ pub struct Donor {
     pub segment_nudges_ms: Vec<f64>,
     /// Donor audio track the analysis correlates (`None`: automatic).
     pub ref_track: Option<usize>,
-    pub linear: bool,
+    /// Segment settings of this donor (`None`: the global ones).
+    pub seg: Option<SegmentOptions>,
     pub analysis: Option<Analysis>,
     /// Language (ISO 639-2/B) and title chosen for an added track (`kind`, order); empty = default.
     pub names: Vec<(Kind, usize, TrackNames)>,
@@ -293,7 +341,7 @@ impl Donor {
             nudge_ms: 0.0,
             segment_nudges_ms: vec![],
             ref_track: None,
-            linear: false,
+            seg: None,
             analysis: None,
             names: vec![],
         }
@@ -303,9 +351,9 @@ impl Donor {
         self.audio.iter().chain(&self.subs).any(|x| *x)
     }
 
-    /// The analysis segment at target time `t` (when there are several and the dub is not linear).
+    /// The analysis segment at target time `t` (when there are several).
     pub fn segment_at(&self, t: f64) -> Option<usize> {
-        let a = self.analysis.as_ref().filter(|a| a.segments.len() > 1 && !self.linear)?;
+        let a = self.analysis.as_ref().filter(|a| a.segments.len() > 1)?;
         Some(a.segments.iter().rposition(|s| s.start <= t).unwrap_or(0))
     }
 
@@ -372,8 +420,14 @@ impl CheckItem {
 #[derive(Clone, Debug, Default)]
 pub struct Drift {
     pub before: Vec<(f64, f64)>,
-    pub levels: Vec<(f64, f64, f64)>,
+    /// `(start, end, ms at start, ms at end)`: a sloped line where the segment drifts.
+    pub levels: Vec<(f64, f64, f64, f64)>,
     pub after: Vec<(f64, f64)>,
+}
+
+/// A drift-graph level from `start` to `end`: the offset line `at` relative to `base`, in ms.
+fn level_line(start: f64, end: f64, base: f64, at: impl Fn(f64) -> f64) -> (f64, f64, f64, f64) {
+    (start, end, (at(start) - base) * 1000.0, (at(end) - base) * 1000.0)
 }
 
 /// What a front end may want to react to after [`Session::pump`].
@@ -395,6 +449,9 @@ enum Msg {
     Event(Option<usize>, Event),
     Probed(Option<usize>, PathBuf, Result<MediaInfo, String>),
     Analyzed(usize, Box<Analysis>),
+    /// New segments for donor `i` from job `generation`.
+    Resegmented(usize, u64, Box<Analysis>),
+    ResegmentFailed(usize, u64, String),
     AnalysisDone,
     Muxed(Box<MuxResult>),
     OutputProbed(PathBuf, Result<MediaInfo, String>),
@@ -482,6 +539,8 @@ pub struct Session {
     pub folders: Folders,
     /// The installation check ([`Session::run_checks`]); empty until it has run.
     pub install: Vec<Check>,
+    /// Per donor: the latest re-segmentation job, and whether one is running / wanted again.
+    reseg: Vec<(u64, bool, bool)>,
     cancel: Arc<AtomicBool>,
     wake: Waker,
     tx: Sender<Msg>,
@@ -523,6 +582,7 @@ impl Session {
             mode: Mode::Single,
             folders: Folders::default(),
             install: vec![],
+            reseg: vec![],
             cancel: Arc::new(AtomicBool::new(false)),
             wake,
             tx,
@@ -805,7 +865,7 @@ impl Session {
                     dub_track: dub,
                     target_track: self.target_ref,
                     ref_track: d.ref_track,
-                    ..AnalyzeOptions::default()
+                    ..self.settings.analysis.options(self.donor_seg(i))
                 };
                 (i, d.src.ok().unwrap().clone(), opts)
             })
@@ -827,6 +887,86 @@ impl Session {
                 }
             }
             base.send(Msg::AnalysisDone);
+        });
+    }
+
+    /// Segment settings donor `i` uses (its own or the global ones).
+    pub fn donor_seg(&self, i: usize) -> SegmentOptions {
+        self.donors.get(i).and_then(|d| d.seg).unwrap_or(self.settings.analysis.seg)
+    }
+
+    /// Set donor `i`'s own segment settings (`None`: follow the global ones) and make its segments
+    /// again.
+    pub fn set_donor_seg(&mut self, i: usize, seg: Option<SegmentOptions>) {
+        let Some(d) = self.donors.get_mut(i) else { return };
+        if d.seg != seg {
+            let before = self.donor_seg(i);
+            self.donors[i].seg = seg;
+            if self.donor_seg(i) != before {
+                self.resegment(i);
+            }
+        }
+    }
+
+    /// Change the analysis settings: new segment settings re-segment the donors that follow them;
+    /// new probe settings void the analyses (a new analysis is needed).
+    pub fn set_analysis_settings(&mut self, a: AnalysisSettings) {
+        let old = self.settings.analysis;
+        if old == a {
+            return;
+        }
+        self.settings.analysis = a;
+        if old.probes_differ(&a) {
+            self.invalidate_all();
+            return;
+        }
+        if old.seg != a.seg {
+            for i in 0..self.donors.len() {
+                if self.donors[i].seg.is_none() {
+                    self.resegment(i);
+                }
+            }
+        }
+    }
+
+    /// A re-segmentation is running.
+    pub fn resegmenting(&self) -> bool {
+        self.reseg.iter().any(|r| r.1)
+    }
+
+    /// Make donor `i`'s segments again from its probes with its current settings, in the
+    /// background (one job per donor at a time; a change meanwhile runs again after it).
+    fn resegment(&mut self, i: usize) {
+        if self.busy() {
+            return;
+        }
+        let (Ok(tools), Some(t)) = (self.tools.clone(), self.target_info().cloned()) else { return };
+        let Some(d) = self.donors.get(i) else { return };
+        let (Some(a), Some(info)) = (d.analysis.clone(), d.src.ok().cloned()) else { return };
+        if self.reseg.len() <= i {
+            self.reseg.resize(i + 1, (0, false, false));
+        }
+        if self.reseg[i].1 {
+            self.reseg[i].2 = true;
+            return;
+        }
+        self.reseg[i].0 += 1;
+        self.reseg[i].1 = true;
+        let generation = self.reseg[i].0;
+        let opts = AnalyzeOptions {
+            dub_track: Some(a.dub.track),
+            target_track: Some(a.target.track),
+            ref_track: Some(a.donor.track),
+            ..self.settings.analysis.options(self.donor_seg(i))
+        };
+        self.stage = "updating segments".into();
+        let p = self.progress();
+        std::thread::spawn(move || {
+            let silent = crate::progress::Silent;
+            match analyze::resegment(&tools, &t, &info, &a, &opts, &silent) {
+                Ok(a) => p.send(Msg::Resegmented(i, generation, Box::new(a))),
+                Err(e) => p.send(Msg::ResegmentFailed(i, generation, format!("{e:#}"))),
+            }
         });
     }
 
@@ -900,7 +1040,7 @@ impl Session {
                     names: names(&d.names),
                     nudge: d.nudge_ms / 1000.0,
                     segment_nudges: d.segment_nudges_ms.iter().map(|x| x / 1000.0).collect(),
-                    linear: d.linear,
+                    linear: false,
                 }
             })
             .collect();
@@ -1008,13 +1148,18 @@ impl Session {
                         .segments
                         .iter()
                         .zip(&a.segments)
-                        .map(|(ps, s)| (s.start, s.end, (ps.offset - a.offset) * 1000.0))
+                        .map(|(ps, s)| level_line(s.start, s.end, a.offset, |t| ps.at(t)))
                         .collect(),
                     Some(dp) => {
                         let end = a.segments.last().map(|s| s.end).unwrap_or(0.0);
-                        dp.segments.iter().map(|ps| (ps.start, end, (ps.offset - a.offset) * 1000.0)).collect()
+                        let ends: Vec<f64> = dp.segments.iter().skip(1).map(|s| s.start).chain([end]).collect();
+                        dp.segments
+                            .iter()
+                            .zip(ends)
+                            .map(|(ps, e)| level_line(ps.start, e, a.offset, |t| ps.at(t)))
+                            .collect()
                     }
-                    None => a.segments.iter().map(|s| (s.start, s.end, (s.offset - a.offset) * 1000.0)).collect(),
+                    None => a.segments.iter().map(|s| level_line(s.start, s.end, a.offset, |t| s.at(t))).collect(),
                 },
             ),
             None => (
@@ -1051,7 +1196,7 @@ impl Session {
                 };
                 v.push((i, format!("original audio ({kind})")));
             } else if let Some(seg) = a.segments.iter().find(|x| t >= x.start && t < x.end) {
-                v.push((i, format!("offset {:+.3} s", seg.offset)));
+                v.push((i, format!("offset {:+.3} s", seg.at(t))));
             }
         }
         v
@@ -1060,7 +1205,7 @@ impl Session {
     // ---- mux -------------------------------------------------------------------------------
 
     pub fn can_mux(&self) -> bool {
-        !self.busy() && self.plan_ok().is_some()
+        !self.busy() && !self.resegmenting() && self.plan_ok().is_some()
     }
 
     /// The output file exists already (the front end asks before replacing it).
@@ -1079,7 +1224,12 @@ impl Session {
         };
         let donors: Vec<MediaInfo> =
             self.plan_donors.iter().filter_map(|&i| self.donors[i].src.ok().cloned()).collect();
-        let opts = MuxOptions { threshold_ms: self.settings.threshold_ms, force, ..MuxOptions::default() };
+        let opts = MuxOptions {
+            threshold_ms: self.settings.threshold_ms,
+            keep_failed: self.settings.keep_failed,
+            force,
+            ..MuxOptions::default()
+        };
         self.phase = Phase::Muxing;
         self.verify_live.clear();
         self.result = None;
@@ -1197,7 +1347,7 @@ impl Session {
     fn batch_options(&self) -> RunOptions {
         let mkvmerge = self.tools.as_ref().is_ok_and(|t| t.mkvmerge.is_some());
         RunOptions {
-            analyze: AnalyzeOptions::default(),
+            analyze: self.settings.analysis.options(self.settings.analysis.seg),
             plan: PlanOptions {
                 // `copy` only works for dubs that need no stretch, splice or fill; automatic copies
                 // those anyway and renders the rest.
@@ -1208,7 +1358,11 @@ impl Session {
                 tweaks: MuxTweaks { strict_interleave: self.settings.strict_interleave, ..MuxTweaks::default() },
                 ..PlanOptions::default()
             },
-            mux: MuxOptions { threshold_ms: self.settings.threshold_ms, ..MuxOptions::default() },
+            mux: MuxOptions {
+                threshold_ms: self.settings.threshold_ms,
+                keep_failed: self.settings.keep_failed,
+                ..MuxOptions::default()
+            },
             out_dir: self.folders.out_dir.clone(),
             dry_run: false,
         }
@@ -1359,6 +1513,41 @@ impl Session {
                 if let Some(d) = self.donors.get_mut(i) {
                     d.analysis = Some(*a);
                 }
+                // A re-segmentation of the old analysis no longer applies.
+                if let Some(r) = self.reseg.get_mut(i) {
+                    r.0 += 1;
+                    r.2 = false;
+                }
+            }
+            // From before the donor's analysis was replaced: only the job is over.
+            Msg::Resegmented(i, generation, _) | Msg::ResegmentFailed(i, generation, _)
+                if self.reseg.get(i).is_none_or(|r| r.0 != generation) =>
+            {
+                if let Some(r) = self.reseg.get_mut(i) {
+                    r.1 = false;
+                }
+            }
+            Msg::Resegmented(i, _, a) => {
+                self.reseg[i].1 = false;
+                if let Some(d) = self.donors.get_mut(i) {
+                    if d.analysis.is_some() {
+                        // Segment nudges belong to the old segments.
+                        d.segment_nudges_ms.clear();
+                        d.analysis = Some(*a);
+                    }
+                }
+                self.stage = "segments updated".into();
+                if std::mem::take(&mut self.reseg[i].2) {
+                    self.resegment(i);
+                } else {
+                    self.replan();
+                }
+                return Some(Update::AnalysisDone);
+            }
+            Msg::ResegmentFailed(i, _, e) => {
+                self.reseg[i].1 = false;
+                self.reseg[i].2 = false;
+                self.log(LogKind::Bad, format!("updating the segments failed: {e}"));
             }
             Msg::AnalysisDone => {
                 self.phase = Phase::Idle;
@@ -1378,15 +1567,29 @@ impl Session {
                 self.phase = Phase::Idle;
                 self.fraction = 1.0;
                 for l in report::verification_lines(&r.verification) {
-                    let kind = if l.contains("FAIL") { LogKind::Bad } else { LogKind::Normal };
+                    let kind = if l.contains("FAIL") {
+                        LogKind::Bad
+                    } else if l.contains("[ ?? ]") {
+                        LogKind::Warn
+                    } else {
+                        LogKind::Normal
+                    };
                     self.log(kind, l);
                 }
-                match (&r.file, r.pass) {
-                    (Some(f), true) => self.log(LogKind::Good, format!("PASS  wrote {}", f.display())),
-                    (Some(f), false) => self.log(LogKind::Bad, format!("FAIL  kept {}", f.display())),
+                match (&r.file, r.verdict) {
+                    (Some(f), Verdict::Pass) => self.log(LogKind::Good, format!("PASS  wrote {}", f.display())),
+                    (Some(f), Verdict::Unverified) => self.log(
+                        LogKind::Warn,
+                        format!("UNVERIFIED  wrote {}; the sync could not be measured, check it by ear", f.display()),
+                    ),
+                    (Some(f), Verdict::Fail) => self.log(LogKind::Bad, format!("FAIL  kept {}", f.display())),
                     (None, _) => self.log(LogKind::Bad, "FAIL  verification failed; output removed".into()),
                 }
-                self.stage = if r.pass { "verified".into() } else { "verification failed".into() };
+                self.stage = match r.verdict {
+                    Verdict::Pass => "verified".into(),
+                    Verdict::Unverified => "written, sync not measurable".into(),
+                    Verdict::Fail => "verification failed".into(),
+                };
                 self.output_info = None;
                 if let (Some(f), Ok(tools)) = (r.file.clone(), self.tools.clone()) {
                     let (tx, wake) = (self.tx.clone(), self.wake.clone());
@@ -1410,6 +1613,7 @@ impl Session {
                 if let RowState::Done(o) = &state {
                     let kind = match o.status {
                         Status::Pass => LogKind::Good,
+                        Status::Unverified => LogKind::Warn,
                         Status::Fail | Status::Error => LogKind::Bad,
                         _ => LogKind::Normal,
                     };
@@ -1427,13 +1631,18 @@ impl Session {
                     RowState::Done(o) => Some(o.status),
                     _ => None,
                 });
-                let (pass, fail) = statuses.fold((0, 0), |(p, f), s| match s {
-                    Status::Pass => (p + 1, f),
-                    Status::Fail | Status::Error => (p, f + 1),
-                    _ => (p, f),
+                let (pass, unverified, fail) = statuses.fold((0, 0, 0), |(p, u, f), s| match s {
+                    Status::Pass => (p + 1, u, f),
+                    Status::Unverified => (p, u + 1, f),
+                    Status::Fail | Status::Error => (p, u, f + 1),
+                    _ => (p, u, f),
                 });
-                self.stage =
-                    if cancelled { "cancelled".into() } else { format!("batch done: {pass} passed, {fail} failed") };
+                let unverified = if unverified > 0 { format!(", {unverified} unverified") } else { String::new() };
+                self.stage = if cancelled {
+                    "cancelled".into()
+                } else {
+                    format!("batch done: {pass} passed{unverified}, {fail} failed")
+                };
                 let stage = self.stage.clone();
                 self.log(if cancelled { LogKind::Warn } else { LogKind::Normal }, stage);
                 self.done_job(if cancelled { "Cancelled" } else { "Batch" });
@@ -1468,8 +1677,15 @@ impl Session {
 /// peaks scaled between the 5th and 99.5th percentile, and the file's duration in the envelope.
 pub fn level(tools: &Tools, media: &MediaInfo, track: usize, points: usize) -> Option<(Vec<f32>, f64)> {
     let cache = decode::default_cache_dir();
-    let env =
-        decode::envelope(tools, &media.path, track, media.duration, cache.as_deref(), &crate::progress::Silent).ok()?;
+    let env = decode::envelope(
+        tools,
+        &media.path,
+        media.audio.get(track)?,
+        media.duration,
+        cache.as_deref(),
+        &crate::progress::Silent,
+    )
+    .ok()?;
     Some((level_points(&env.data, points), env.duration()))
 }
 
