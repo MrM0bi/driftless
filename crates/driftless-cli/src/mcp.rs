@@ -383,7 +383,8 @@ fn tool_list() -> Value {
         (auto|copy|flac|aac|ac3|eac3|opus; auto copies when nothing is stretched or spliced, else FLAC), bitrate \
         (\"640k\"), sample_rate, default (true = the first added audio track, or \"D1:a0\"), nudge_ms ([\"40\"] or \
         [\"D2=40\"]), segment_nudge_ms ([\"D1:3=40\"]), no_fill, muxer (auto|ffmpeg|mkvmerge), strict_interleave, \
-        no_chapters, no_attachments. Mux: threshold_ms (40), keep_failed, force (overwrite an existing output; \
+        no_chapters, no_attachments, order (\"D1:a0,T:a0,D1:s0\": these output tracks first, per kind; the rest \
+        follow in the default order). Mux: threshold_ms (40), keep_failed, force (overwrite an existing output; \
         ask the user first), integrity.";
     let path = |d: &str| json!({ "type": "string", "description": d });
     let files = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": d });

@@ -207,6 +207,15 @@ pub fn plan_lines(p: &Plan, target: &MediaInfo, donors: &[MediaInfo]) -> Vec<Str
         }
         l.push(format!("  rename  target {what} #{}: {}", r.order, parts.join(", ")));
     }
+    if p.reordered() {
+        for kind in [crate::plan::Kind::Audio, crate::plan::Kind::Subtitle] {
+            let o: Vec<String> = p.order(kind).iter().map(|t| t.label()).collect();
+            if !o.is_empty() {
+                let what = if kind == crate::plan::Kind::Audio { "audio" } else { "subs " };
+                l.push(format!("  order   {what} {}", o.join(", ")));
+            }
+        }
+    }
     let mut tw = Vec::new();
     if p.tweaks.strict_interleave {
         tw.push("strict interleaving (-max_interleave_delta 0)");

@@ -219,6 +219,10 @@ struct TrackOpts {
     /// Leave out the target's attachments (fonts, cover images).
     #[arg(long)]
     no_attachments: bool,
+    /// Output track order, per kind: these tracks first, e.g. D1:a0,T:a0,D1:s0; the rest follow in
+    /// the default order (kept target tracks, then added ones).
+    #[arg(long, value_delimiter = ',', value_parser = parse_any_track)]
+    order: Vec<TrackId>,
 }
 
 #[derive(Clone)]
@@ -226,6 +230,10 @@ struct Keep(Option<Vec<usize>>);
 
 fn parse_keep(s: &str) -> Result<Keep, String> {
     parse_list(s).map(Keep).ok_or_else(|| format!("expected all, none or a list like 0,2: {s}"))
+}
+
+fn parse_any_track(s: &str) -> Result<TrackId, String> {
+    TrackId::parse(s).ok_or_else(|| format!("expected a track like T:a0, D1:a0 or D2:s1: {s}"))
 }
 
 fn parse_track(s: &str) -> Result<TrackId, String> {
@@ -537,6 +545,7 @@ fn plan_opts(n_donors: usize, c: &AnalysisOpts, t: &TrackOpts, tools: &Tools) ->
             drop_chapters: t.no_chapters,
             drop_attachments: t.no_attachments,
         },
+        order: t.order.clone(),
     })
 }
 

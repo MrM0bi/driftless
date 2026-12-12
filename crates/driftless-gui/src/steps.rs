@@ -3,7 +3,7 @@
 use crate::app::{App, DefaultPick, LogKind, MUXERS, Phase, Step};
 use crate::theme::{self, icon};
 use driftless_core::lang;
-use driftless_core::plan::Kind;
+use driftless_core::plan::{Kind, Source};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, vec2};
@@ -699,96 +699,138 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
         ui.add_enabled(!busy, b).on_hover_text("The audio track players start with").clicked() && !on
     };
     let renamed = |kind: Kind, order: usize| plan.target_renames.iter().find(|r| r.kind == kind && r.order == order);
-    egui::Grid::new("out-tracks").num_columns(5).spacing([8.0, 6.0]).show(ui, |ui| {
-        if let Some(t) = &t {
-            for &k in &plan.target_audio {
-                let a = &t.audio[k];
-                ui.label(RichText::new("T").color(theme::MUTED)).on_hover_text(audio_text(a, None).0);
-                let lang = renamed(Kind::Audio, k).and_then(|r| r.language.clone()).or(a.language.clone());
-                replan |= names_editor(
-                    ui,
-                    &mut app.target_names,
-                    ("t", 0),
-                    Kind::Audio,
-                    k,
-                    lang.as_deref(),
-                    a.title.as_deref(),
-                    busy,
-                );
-                ui.label(
-                    RichText::new(format!("{} {}", codec_label(&a.codec), channels(a.channels))).color(theme::MUTED),
-                );
-                if default_switch(ui, effective == DefaultPick::Target(k)) {
-                    default_pick = DefaultPick::Target(k);
+    // Rows in output order; a row's grip drags it to another place among the tracks of its kind.
+    let mut rows: Vec<(Kind, egui::Rect)> = Vec::new();
+    let mut drag: Option<(Option<usize>, Kind, usize, usize, bool)> = None;
+    let grid = egui::Grid::new("out-tracks").num_columns(6).spacing([8.0, 6.0]).show(ui, |ui| {
+        for kind in [Kind::Audio, Kind::Subtitle] {
+            let order = plan.order(kind);
+            for (n, id) in order.iter().enumerate() {
+                let k = id.order;
+                let donor = match id.source {
+                    Source::Target => None,
+                    Source::Donor(d) => Some(app.plan_donors[d]),
+                };
+                let r = drag_grip(ui, order.len() > 1 && !busy);
+                rows.push((kind, r.rect));
+                if r.dragged() || r.drag_stopped() {
+                    drag = Some((donor, kind, k, n, r.drag_stopped()));
                 }
-                ui.end_row();
-            }
-        }
-        for (k, dp) in plan.donors.iter().enumerate() {
-            let i = app.plan_donors[k];
-            for a in &dp.audio {
-                ui.label(RichText::new(format!("D{}", i + 1)).color(theme::donor(i)));
-                replan |= names_editor(
-                    ui,
-                    &mut app.donors[i].names,
-                    ("d", i),
-                    Kind::Audio,
-                    a.track,
-                    a.language.as_deref(),
-                    a.title.as_deref(),
-                    busy,
-                );
-                let est = driftless_core::report::approx_size(a.est_bitrate, duration).unwrap_or_default();
-                ui.label(
-                    RichText::new(format!("{} {est}", crate::ui::codec_word(a.codec)).trim_end()).color(theme::MUTED),
-                )
-                .on_hover_text(&a.codec_reason);
-                if default_switch(ui, effective == DefaultPick::Donor(i, a.track)) {
-                    default_pick = DefaultPick::Donor(i, a.track);
+                match (id.source, &t) {
+                    (Source::Target, Some(t)) => {
+                        let (hover, lang0, title0, what) = match kind {
+                            Kind::Audio => {
+                                let a = &t.audio[k];
+                                let what = format!("{} {}", codec_label(&a.codec), channels(a.channels));
+                                (audio_text(a, None).0, a.language.clone(), a.title.clone(), what)
+                            }
+                            Kind::Subtitle => {
+                                let st = &t.subtitles[k];
+                                (
+                                    sub_text(st),
+                                    st.language.clone(),
+                                    st.title.clone(),
+                                    format!("{} subs", codec_label(&st.codec)),
+                                )
+                            }
+                        };
+                        ui.label(RichText::new("T").color(theme::MUTED)).on_hover_text(hover);
+                        let lang = renamed(kind, k).and_then(|r| r.language.clone()).or(lang0);
+                        replan |= names_editor(
+                            ui,
+                            &mut app.target_names,
+                            ("t", 0),
+                            kind,
+                            k,
+                            lang.as_deref(),
+                            title0.as_deref(),
+                            busy,
+                        );
+                        ui.label(RichText::new(what).color(theme::MUTED));
+                        if kind == Kind::Subtitle {
+                            ui.label("");
+                        } else if default_switch(ui, effective == DefaultPick::Target(k)) {
+                            default_pick = DefaultPick::Target(k);
+                        }
+                    }
+                    (Source::Donor(d), _) => {
+                        let i = app.plan_donors[d];
+                        let dp = &plan.donors[d];
+                        ui.label(RichText::new(format!("D{}", i + 1)).color(theme::donor(i)));
+                        let (lang, title) = match kind {
+                            Kind::Audio => {
+                                dp.audio.iter().find(|a| a.track == k).map(|a| (a.language.clone(), a.title.clone()))
+                            }
+                            Kind::Subtitle => {
+                                dp.subs.iter().find(|s| s.track == k).map(|s| (s.language.clone(), s.title.clone()))
+                            }
+                        }
+                        .unwrap_or_default();
+                        replan |= names_editor(
+                            ui,
+                            &mut app.donors[i].names,
+                            ("d", i),
+                            kind,
+                            k,
+                            lang.as_deref(),
+                            title.as_deref(),
+                            busy,
+                        );
+                        match dp.audio.iter().find(|a| a.track == k).filter(|_| kind == Kind::Audio) {
+                            Some(a) => {
+                                let est =
+                                    driftless_core::report::approx_size(a.est_bitrate, duration).unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!("{} {est}", crate::ui::codec_word(a.codec)).trim_end())
+                                        .color(theme::MUTED),
+                                )
+                                .on_hover_text(&a.codec_reason);
+                                if default_switch(ui, effective == DefaultPick::Donor(i, k)) {
+                                    default_pick = DefaultPick::Donor(i, k);
+                                }
+                            }
+                            None => {
+                                ui.label(RichText::new("subs, retimed").color(theme::MUTED));
+                                ui.label("");
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                ui.end_row();
-            }
-        }
-        if let Some(t) = &t {
-            for &k in &plan.target_subs {
-                let st = &t.subtitles[k];
-                ui.label(RichText::new("T").color(theme::MUTED)).on_hover_text(sub_text(st));
-                let lang = renamed(Kind::Subtitle, k).and_then(|r| r.language.clone()).or(st.language.clone());
-                replan |= names_editor(
-                    ui,
-                    &mut app.target_names,
-                    ("t", 0),
-                    Kind::Subtitle,
-                    k,
-                    lang.as_deref(),
-                    st.title.as_deref(),
-                    busy,
-                );
-                ui.label(RichText::new(format!("{} subs", codec_label(&st.codec))).color(theme::MUTED));
-                ui.label("");
-                ui.end_row();
-            }
-        }
-        for (k, dp) in plan.donors.iter().enumerate() {
-            let i = app.plan_donors[k];
-            for s in &dp.subs {
-                ui.label(RichText::new(format!("D{}", i + 1)).color(theme::donor(i)));
-                replan |= names_editor(
-                    ui,
-                    &mut app.donors[i].names,
-                    ("d", i),
-                    Kind::Subtitle,
-                    s.track,
-                    s.language.as_deref(),
-                    s.title.as_deref(),
-                    busy,
-                );
-                ui.label(RichText::new("subs, retimed").color(theme::MUTED));
-                ui.label("");
                 ui.end_row();
             }
         }
     });
+    if let Some((donor, kind, k, pos, dropped)) = drag {
+        // Gap the pointer is over (0 = before the first row of the kind), and the line marking it.
+        let same: Vec<egui::Rect> = rows.iter().filter(|r| r.0 == kind).map(|r| r.1).collect();
+        if let (Some(y), Some(first), Some(last)) =
+            (ui.input(|i| i.pointer.interact_pos()).map(|p| p.y), same.first(), same.last())
+        {
+            let gap = same.iter().filter(|r| r.center().y < y).count();
+            let line_y = match gap {
+                0 => first.top() - 3.0,
+                g if g == same.len() => last.bottom() + 3.0,
+                g => (same[g - 1].bottom() + same[g].top()) / 2.0,
+            };
+            // Without the dragged row the others close up.
+            let to = if gap > pos { gap - 1 } else { gap };
+            if dropped {
+                // Replans itself; no-op when the track lands where it was.
+                app.place_track(donor, kind, k, to);
+            } else {
+                let x = grid.response.rect.x_range();
+                // The dragged row stays tinted; the line shows where it would land.
+                if let Some(row) = same.get(pos) {
+                    let r = egui::Rect::from_x_y_ranges(x, row.y_range().expand(3.0));
+                    ui.painter().rect_filled(r, 4, theme::ACCENT.gamma_multiply(0.12));
+                }
+                if to != pos {
+                    ui.painter().hline(x, line_y, Stroke::new(2.0_f32, theme::ACCENT));
+                }
+            }
+        }
+    }
     if default_pick != app.default_audio {
         app.default_audio = default_pick;
         replan = true;
@@ -937,6 +979,35 @@ fn output(ui: &mut egui::Ui, app: &mut App) {
 
 /// Language (combo box with type-to-filter) and title of one output track, stored in `names`.
 /// Returns true when a committed change needs a new plan.
+/// The handle a track row is dragged by: two columns of dots, a grab cursor on hover.
+fn drag_grip(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::drag() } else { Sense::hover() };
+    let (rect, r) = ui.allocate_exact_size(vec2(14.0, 24.0), sense);
+    let c = if !enabled {
+        theme::LINE
+    } else if r.dragged() {
+        theme::ACCENT
+    } else if r.hovered() {
+        theme::TEXT
+    } else {
+        theme::FAINT
+    };
+    let m = rect.center();
+    for dx in [-2.5, 2.5] {
+        for dy in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(m + vec2(dx, dy), 1.3, c);
+        }
+    }
+    if enabled {
+        if r.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+    if enabled { r.on_hover_text("Drag to reorder") } else { r }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn names_editor(
     ui: &mut egui::Ui,
@@ -1086,12 +1157,11 @@ fn before_after(ui: &mut egui::Ui, app: &App, plan: &driftless_core::Plan) {
             }
             Some(Ok(o)) => {
                 ui.label(RichText::new(media_meta(o)).color(theme::MUTED));
-                let (ka, ks) = (plan.target_audio.len(), plan.target_subs.len());
                 for a in &o.audio {
                     ui.horizontal(|ui| {
                         let title = a.title.as_deref().map(|t| format!(" \"{t}\"")).unwrap_or_default();
                         ui.label(format!("{}{title}", audio_text(a, None).0));
-                        if a.order >= ka {
+                        if plan.is_added(Kind::Audio, a.order) {
                             tag(ui, "new", theme::GOOD, theme::GOOD_BG);
                         }
                         if a.default {
@@ -1102,7 +1172,7 @@ fn before_after(ui: &mut egui::Ui, app: &App, plan: &driftless_core::Plan) {
                 for s in &o.subtitles {
                     ui.horizontal(|ui| {
                         ui.label(sub_text(s));
-                        if s.order >= ks {
+                        if plan.is_added(Kind::Subtitle, s.order) {
                             tag(ui, "new", theme::GOOD, theme::GOOD_BG);
                         }
                     });

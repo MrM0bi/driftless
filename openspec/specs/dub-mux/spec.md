@@ -141,6 +141,21 @@ and "Too many packets buffered" one with `-max_muxing_queue_size 9999`, both rep
 - **WHEN** ffmpeg warns that it forced the interleaving
 - **THEN** the output is muxed again with `-max_interleave_delta 0` and the result names the fix
 
+### Requirement: Track order
+
+The output's audio tracks and its subtitle tracks SHALL each be orderable (`--order`, the TUI and
+the GUI): the tracks given come first, in that order, the others follow in the default order (kept
+target tracks, then the added ones by donor); video stays first. A track that is not in the output
+SHALL be refused. Both muxers SHALL write the same order (ffmpeg by its map order, mkvmerge by
+`--track-order`); default flags, renames, verification (tags, sync of each added track) and the
+integrity check SHALL follow the tracks to their new positions, and the plan text SHALL list a
+changed order.
+
+#### Scenario: Dub first
+- **WHEN** `driftless mux T D --add D1:a0 --order D1:a0`
+- **THEN** the dub is the output's first audio track, the target's audio follows, and verification
+  passes
+
 ### Requirement: Segment nudges
 
 Besides a nudge for a whole donor, each of its plan segments SHALL take an extra nudge; verification

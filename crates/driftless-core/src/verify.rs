@@ -4,7 +4,7 @@
 use crate::analyze::{AnalyzeOptions, Probe, ResidualStats, fine_probes, residual_stats};
 use crate::decode;
 use crate::features::detrend;
-use crate::plan::Plan;
+use crate::plan::{Kind, Plan, Source, TrackId};
 use crate::probe::{MediaInfo, probe};
 use crate::{Progress, Tools, lang};
 use anyhow::Result;
@@ -81,12 +81,11 @@ pub struct Expected {
 impl Expected {
     pub fn from_plan(plan: &Plan) -> Self {
         let mut new_audio = Vec::new();
-        let mut n = plan.target_audio.len();
         for (i, dp) in plan.donors.iter().enumerate() {
             for a in &dp.audio {
                 new_audio.push(ExpectedAudio {
                     label: format!("D{}:a{} {}", i + 1, a.track, a.language.as_deref().unwrap_or("und")),
-                    output_track: n,
+                    output_track: plan.output_audio_index(i, a.track).unwrap_or(usize::MAX),
                     ref_track: dp.target_ref_track,
                     language: a.language.clone(),
                     offset: dp.nudge,
@@ -97,15 +96,13 @@ impl Expected {
                         .map(|(s, e)| (s.start, *e))
                         .collect(),
                 });
-                n += 1;
             }
         }
         let mut new_subs = Vec::new();
-        let mut m = plan.target_subs.len();
-        for dp in &plan.donors {
+        for (i, dp) in plan.donors.iter().enumerate() {
             for s in &dp.subs {
-                new_subs.push((m, s.language.clone()));
-                m += 1;
+                let id = TrackId::new(Source::Donor(i), Kind::Subtitle, s.track);
+                new_subs.push((plan.output_index(id).unwrap_or(usize::MAX), s.language.clone()));
             }
         }
         Expected { audio_tracks: plan.audio_count(), sub_tracks: plan.sub_count(), new_audio, new_subs }
@@ -342,7 +339,16 @@ pub fn integrity(
         &map(&mut plan.target_audio.iter().copied(), &mut plan.target_subs.iter().copied()),
     )?;
     progress.stage("integrity: hashing output streams");
-    let b = stream_hashes(tools, output, &map(&mut (0..plan.target_audio.len()), &mut (0..plan.target_subs.len())))?;
+    // The kept tracks in the output, in the same sequence (they may sit elsewhere when reordered).
+    let at = |kind: Kind, k: usize| plan.output_index(TrackId::new(Source::Target, kind, k)).unwrap_or(usize::MAX);
+    let b = stream_hashes(
+        tools,
+        output,
+        &map(
+            &mut plan.target_audio.iter().map(|&k| at(Kind::Audio, k)),
+            &mut plan.target_subs.iter().map(|&k| at(Kind::Subtitle, k)),
+        ),
+    )?;
     let video = usize::from(target.video.is_some());
     let converted = |i: usize| {
         let ai = i.checked_sub(video);
