@@ -161,6 +161,8 @@ pub struct Folders {
     pub outputs_left_out: usize,
     /// A folder could not be read.
     pub error: Option<String>,
+    /// Language and title of the dub added from each donor folder (empty: from the track).
+    pub names: Vec<TrackNames>,
 }
 
 impl Folders {
@@ -174,6 +176,19 @@ impl Folders {
 
     pub fn running(&self) -> Option<usize> {
         self.rows.iter().position(|r| r.state.running())
+    }
+
+    /// Donor folder `i`'s dub language and title, to edit.
+    pub fn names_mut(&mut self, i: usize) -> &mut TrackNames {
+        if self.names.len() <= i {
+            self.names.resize(i + 1, TrackNames::default());
+        }
+        &mut self.names[i]
+    }
+
+    /// Donor folder `i`'s dub language and title as given (empty: from the track).
+    pub fn names(&self, i: usize) -> TrackNames {
+        self.names.get(i).map(TrackNames::cleaned).unwrap_or_default()
     }
 }
 
@@ -1024,11 +1039,8 @@ impl Session {
         let used: Vec<usize> =
             self.active_donors().into_iter().filter(|&i| self.donors[i].analysis.is_some()).collect();
         let pick = |v: &[bool]| -> Vec<usize> { v.iter().enumerate().filter(|(_, x)| **x).map(|(k, _)| k).collect() };
-        let clean = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let names = |v: &[(Kind, usize, TrackNames)]| -> Vec<(Kind, usize, TrackNames)> {
-            v.iter()
-                .map(|n| (n.0, n.1, TrackNames { language: clean(&n.2.language), title: clean(&n.2.title) }))
-                .collect()
+            v.iter().map(|n| (n.0, n.1, n.2.cleaned())).collect()
         };
         let donors = used
             .iter()
@@ -1274,6 +1286,9 @@ impl Session {
     pub fn remove_batch_donors(&mut self, i: usize) {
         if i < self.folders.donors.len() {
             self.folders.donors.remove(i);
+            if i < self.folders.names.len() {
+                self.folders.names.remove(i);
+            }
             self.pair_folders();
         }
     }
@@ -1332,6 +1347,7 @@ impl Session {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         self.folders.donors.clear();
+        self.folders.names.clear();
         self.folders.donors.push(d);
         self.folders.out_dir = Some(o);
         self.set_batch_targets(t);
@@ -1342,13 +1358,24 @@ impl Session {
         !self.busy() && self.tools.is_ok() && !self.folders.donors.is_empty() && self.folders.counts().0 > 0
     }
 
-    /// What every pair gets: the automatic dub per donor, every target track kept, the audio format,
-    /// muxer, gap filling and threshold from the settings; existing outputs are skipped.
-    fn batch_options(&self) -> RunOptions {
+    /// What every pair gets: the automatic dub per donor (named as chosen per donor folder), every
+    /// target track kept, the audio format, muxer, gap filling and threshold from the settings;
+    /// existing outputs are skipped.
+    pub fn batch_options(&self) -> RunOptions {
         let mkvmerge = self.tools.as_ref().is_ok_and(|t| t.mkvmerge.is_some());
+        let donors = (0..self.folders.donors.len())
+            .map(|i| {
+                let n = self.folders.names(i);
+                DonorOptions {
+                    names: if n.is_empty() { vec![] } else { vec![(Kind::Audio, crate::plan::ALL_TRACKS, n)] },
+                    ..DonorOptions::default()
+                }
+            })
+            .collect();
         RunOptions {
             analyze: self.settings.analysis.options(self.settings.analysis.seg),
             plan: PlanOptions {
+                donors,
                 // `copy` only works for dubs that need no stretch, splice or fill; automatic copies
                 // those anyway and renders the rest.
                 codec: Codec::parse(self.codec_name()).filter(|c| *c != Codec::Copy),
@@ -1808,5 +1835,21 @@ mod tests {
         s.remove_batch_donors(0);
         assert!(s.folders.rows.iter().all(|r| r.donors.is_empty() && !r.paired()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_dub_names_follow_their_donor_folder() {
+        let mut s = session();
+        s.folders.donors = vec!["/d1".into(), "/d2".into()];
+        s.folders.names_mut(1).language = Some("ger".into());
+        s.folders.names_mut(1).title = Some("  ".into());
+        let o = s.batch_options();
+        assert!(o.plan.donors[0].names.is_empty());
+        let (kind, track, n) = &o.plan.donors[1].names[0];
+        assert_eq!((*kind, *track), (Kind::Audio, crate::plan::ALL_TRACKS));
+        assert_eq!((n.language.as_deref(), n.title.as_deref()), (Some("ger"), None));
+        // Removing D1 moves D2's names up with it.
+        s.remove_batch_donors(0);
+        assert_eq!(s.folders.names(0).language.as_deref(), Some("ger"));
     }
 }

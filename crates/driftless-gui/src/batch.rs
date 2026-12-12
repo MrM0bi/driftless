@@ -252,8 +252,43 @@ fn options(ui: &mut egui::Ui, app: &mut App) {
         ui.add(egui::DragValue::new(&mut app.s.settings.threshold_ms).range(5.0..=500.0).suffix(" ms"));
         ui.end_row();
     });
+    dub_names(ui, app);
     ui.checkbox(&mut app.s.settings.fill, "Fill stretches without dub with the original audio");
     ui.checkbox(&mut app.s.settings.keep_failed, "Keep outputs that fail verification (*.FAILED.mkv)");
+}
+
+/// Per donor folder: the language and title of the added dub (default: the track's own, else the
+/// language guessed from the file name).
+fn dub_names(ui: &mut egui::Ui, app: &mut App) {
+    if app.folders.donors.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::Grid::new("batch-names").num_columns(3).spacing([8.0, 8.0]).show(ui, |ui| {
+        for i in 0..app.folders.donors.len() {
+            ui.label(RichText::new(format!("D{} dub", i + 1)).color(theme::donor(i)))
+                .on_hover_text("Language and title of the track added from this folder, for every pair");
+            let n = app.folders.names(i);
+            if let Some(code) =
+                crate::steps::lang_combo(ui, ("batch-lang", i), n.language.as_deref(), Some("Automatic"))
+            {
+                app.s.folders.names_mut(i).language = Some(code);
+            }
+            let mut t = n.title.unwrap_or_default();
+            let r = ui
+                .add_sized(
+                    [140.0, 24.0],
+                    egui::TextEdit::singleline(&mut t)
+                        .vertical_align(Align::Center)
+                        .hint_text(theme::hint("automatic title")),
+                )
+                .on_hover_text("Track title shown by players; empty = the track's title or the language name");
+            if r.changed() {
+                app.s.folders.names_mut(i).title = Some(t);
+            }
+            ui.end_row();
+        }
+    });
 }
 
 /// The folder layout the batch expects, drawn as a small file tree.

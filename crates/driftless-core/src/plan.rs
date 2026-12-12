@@ -273,6 +273,18 @@ pub struct TrackNames {
     pub title: Option<String>,
 }
 
+impl TrackNames {
+    /// Trimmed, with empty values meaning "not given".
+    pub fn cleaned(&self) -> TrackNames {
+        let clean = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        TrackNames { language: clean(&self.language), title: clean(&self.title) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.language.is_none() && self.title.is_none()
+    }
+}
+
 /// Per-donor choices.
 #[derive(Clone, Debug, Default)]
 pub struct DonorOptions {
@@ -698,7 +710,7 @@ fn pick_list(list: Option<&[usize]>, n: usize, what: &str) -> anyhow::Result<Vec
     }
 }
 
-fn names_for(dopt: &DonorOptions, kind: Kind, track: usize) -> TrackNames {
+pub(crate) fn names_for(dopt: &DonorOptions, kind: Kind, track: usize) -> TrackNames {
     let find = |t: usize| dopt.names.iter().find(|(k, x, _)| *k == kind && *x == t).map(|x| x.2.clone());
     let (one, all) = (find(track).unwrap_or_default(), find(ALL_TRACKS).unwrap_or_default());
     TrackNames { language: one.language.or(all.language), title: one.title.or(all.title) }

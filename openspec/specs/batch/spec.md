@@ -31,12 +31,17 @@ not be targets. Targets with no or several equal matches SHALL be reported as un
 ### Requirement: Skips and dry run
 
 A pair SHALL be skipped when the target already has every language that would be added, or when
-its output exists (without `--force`). `--dry-run` SHALL only print the pairing and the planned
-outputs.
+its output exists (without `--force`). A language given for the added track (`--lang`, or the donor
+folder's language in batch mode) SHALL count as the language that would be added, for the skip and
+for the output name. `--dry-run` SHALL only print the pairing and the planned outputs.
 
 #### Scenario: Already dubbed
 - **WHEN** the target already has a German track and the donor's dub is German
 - **THEN** the pair is skipped with that reason and nothing is analyzed
+
+#### Scenario: Untagged dub named by hand
+- **WHEN** the donor's dub has no language tag and the user gives `ger` for it
+- **THEN** the output is named `<target>.ger.mkv` and its added track is tagged German
 
 ### Requirement: Summary and exit code
 
@@ -60,7 +65,9 @@ order, then the unpaired targets with the reason), each donor with how it was ma
 donor files SHALL be choosable by hand from the donor folder's files, or the target left out.
 Running the queue SHALL treat every pair like `driftless batch` with the automatic dub, every target
 track kept, and the audio format, muxer, gap filling, threshold and keeping failed outputs set in the panel (`copy` is not
-offered; automatic copies where it can); existing outputs are skipped. Each row SHALL show waiting,
+offered; automatic copies where it can); existing outputs are skipped. Each donor folder SHALL offer
+a language and a title for the dub it adds to every pair (default: automatic, the track's own, else
+guessed from the file name, like `--lang` / `--title` on `driftless batch`). Each row SHALL show waiting,
 running (with stage and progress), PASS, UNVERIFIED, FAIL, error, skipped or unpaired, with the medians, the
 reason or the error. A muxed pair SHALL offer a drift graph per donor: the analysis' deviations
 from one offset and its levels, and the verification's deviations after the mux. Cancel SHALL stop the queue after the running pair (its partial output removed,
