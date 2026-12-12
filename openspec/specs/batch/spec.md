@@ -42,7 +42,7 @@ outputs.
 
 Every pair SHALL run like `mux` (analysis, render, verification, publish or discard) and failures
 SHALL NOT stop the batch. The end SHALL be a summary table; the exit code SHALL be 2 if any pair
-failed verification, 1 if any errored, else 0.
+failed verification, else 1 if any errored, else 3 if any is UNVERIFIED, else 0.
 
 #### Scenario: One failure
 - **WHEN** one of five pairs fails verification
@@ -59,9 +59,9 @@ folders and optionally an output folder; the pairing SHALL appear at once as a q
 order, then the unpaired targets with the reason), each donor with how it was matched. Every row's
 donor files SHALL be choosable by hand from the donor folder's files, or the target left out.
 Running the queue SHALL treat every pair like `driftless batch` with the automatic dub, every target
-track kept, and the audio format, muxer, gap filling and threshold set in the panel (`copy` is not
+track kept, and the audio format, muxer, gap filling, threshold and keeping failed outputs set in the panel (`copy` is not
 offered; automatic copies where it can); existing outputs are skipped. Each row SHALL show waiting,
-running (with stage and progress), PASS, FAIL, error, skipped or unpaired, with the medians, the
+running (with stage and progress), PASS, UNVERIFIED, FAIL, error, skipped or unpaired, with the medians, the
 reason or the error. A muxed pair SHALL offer a drift graph per donor: the analysis' deviations
 from one offset and its levels, and the verification's deviations after the mux. Cancel SHALL stop the queue after the running pair (its partial output removed,
 the pair waiting again); a failure SHALL NOT stop it. "Pair again" reads the folders anew.

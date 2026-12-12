@@ -253,6 +253,7 @@ fn options(ui: &mut egui::Ui, app: &mut App) {
         ui.end_row();
     });
     ui.checkbox(&mut app.s.settings.fill, "Fill stretches without dub with the original audio");
+    ui.checkbox(&mut app.s.settings.keep_failed, "Keep outputs that fail verification (*.FAILED.mkv)");
 }
 
 /// The folder layout the batch expects, drawn as a small file tree.
@@ -377,6 +378,7 @@ fn status_badge(ui: &mut egui::Ui, row: &BatchRow) {
         None => ("waiting", theme::MUTED, theme::RAISED),
         Some(o) => match o.status {
             Status::Pass => ("PASS", theme::ON_ACCENT, theme::GOOD),
+            Status::Unverified => ("UNVERIFIED", theme::ON_ACCENT, theme::WARN),
             Status::Fail => ("FAIL", theme::ON_ACCENT, theme::BAD),
             Status::Error => ("error", theme::BAD, theme::BAD_BG),
             Status::Skip => ("skipped", theme::MUTED, theme::RAISED),
@@ -607,7 +609,7 @@ fn result_cell(ui: &mut egui::Ui, app: &App, row: &BatchRow) {
                 open = !open;
             }
         }
-        if let (Some(f), Status::Pass) = (&o.output, o.status) {
+        if let (Some(f), Status::Pass | Status::Unverified) = (&o.output, o.status) {
             if ui.add(small("Show in folder")).on_hover_text(f.display().to_string()).clicked() {
                 driftless_core::tools::reveal(f);
             }
@@ -663,7 +665,14 @@ fn drift_stats(ui: &mut egui::Ui, m: &driftless_core::batch::Measured) {
                 ms(s.max_abs_ms),
                 s.within_tolerance * 100.0
             );
-            line(ui, None, "after", text, if t.pass { theme::GOOD } else { theme::BAD });
+            let (text, c) = match (t.pass, t.measured) {
+                (true, _) => (text, theme::GOOD),
+                (false, true) => (text, theme::BAD),
+                (false, false) => {
+                    (format!("not measurable ({} of {} probes confident)", s.confident, s.probes), theme::WARN)
+                }
+            };
+            line(ui, None, "after", text, c);
         }
     }
 }
@@ -736,9 +745,8 @@ fn drift_graph(ui: &mut egui::Ui, d: &Drift, duration: f64, donor: usize) {
         let label = if v == 0.0 { "0".to_string() } else { format!("{v:+.0}") };
         p.text(pos2(lane.left() - 6.0, y(v)), Align2::RIGHT_CENTER, label, FontId::monospace(10.0), theme::FAINT);
     }
-    for (s0, s1, v) in &d.levels {
-        let yy = y(*v);
-        p.line_segment([pos2(x(*s0), yy), pos2(x(*s1), yy)], Stroke::new(2.0_f32, dc.gamma_multiply(0.6)));
+    for (s0, s1, v0, v1) in &d.levels {
+        p.line_segment([pos2(x(*s0), y(*v0)), pos2(x(*s1), y(*v1))], Stroke::new(2.0_f32, dc.gamma_multiply(0.6)));
     }
     let dots = |pts: &[(f64, f64)], c: Color32, rad: f32| {
         for (t, v) in pts {

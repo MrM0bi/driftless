@@ -34,15 +34,71 @@ drift over the runtime and explains clearly more probes; then the speed is repor
 - **WHEN** the residual contains offset steps of tens of milliseconds
 - **THEN** the speed stays exact and the steps become segments
 
-### Requirement: Edit steps become segments
+### Requirement: Segments by penalised partition
 
-The system SHALL split the confident fine-probe residuals into constant-offset segments when at
-least 2 consecutive probes agree within 8 ms and differ by more than 15 ms from the current level,
-and SHALL place each boundary by comparing short-window correlation under both offsets.
+The system SHALL keep only confident probes that at least 2 others within ±60 s confirm (15 ms),
+weight each by its correlation, and split them into segments (an offset line each) minimising the
+weighted squared residuals (noise scale at least 4 ms) plus a penalty per segment set by the
+sensitivity (0 = one segment) and a penalty per drifting segment. A segment SHALL have at least the
+minimum probes and length; neighbours whose lines stay within 12 ms SHALL be merged. Each boundary
+SHALL be placed by comparing short-window correlation under both lines.
 
 #### Scenario: Reel-change step
 - **WHEN** the offset changes by 90 ms halfway through the film
 - **THEN** two segments are reported with their offsets and a boundary between the neighbouring probes
+
+#### Scenario: Stray probes
+- **WHEN** two probes minutes apart agree on an offset 200 ms off and nothing near them confirms it
+- **THEN** no segment is made for them
+
+#### Scenario: Known edit steps
+- **WHEN** Southpaw is analyzed with the defaults
+- **THEN** its 7 segments are found, with the offsets in docs/testing.md within 1 ms
+
+### Requirement: Drift inside segments
+
+With drift `auto` a segment SHALL get a drift (offset change per second) when that pays for its
+penalty, the segment spans at least 300 s with at least 12 probes, at least 2 in each third of it,
+and the drift moves the offset at least 15 ms over it (at most 500 ppm); `off` never, `on` always (within those limits). Drifting segments SHALL be rendered by
+fractional reads (windowed-sinc interpolation) and subtitles retimed along the same line.
+
+#### Scenario: A step with few probes after it
+- **WHEN** the offset steps +180 ms in the end credits and only three probes measure the new offset
+- **THEN** the result is a step between the last probe of the old offset and the first of the new,
+  not a drift
+
+#### Scenario: Dub conformed at a slightly different rate
+- **WHEN** the offset slides 60 ms over 20 minutes and snaps back at a reel change
+- **THEN** one drifting segment covers the slide, not a staircase of steps
+
+### Requirement: Segment settings without new probes
+
+Sensitivity, drift, minimum probes and minimum length SHALL be settable globally and per donor (CLI
+`--sensitivity [Dn=]X`, `--drift [Dn=]auto|off|on`, `--min-segment-probes`, `--min-segment-length`;
+GUI and TUI), and changing them SHALL make the segments again from the existing probes (`resegment`,
+envelopes from the cache). Probe confidence, spacing and window SHALL be settable too and need a new
+analysis.
+
+#### Scenario: Moving the slider
+- **WHEN** the sensitivity of an analyzed donor is changed in the GUI
+- **THEN** its segments are recomputed from the same probes and the timeline redraws without a new analysis
+
+### Requirement: Side envelope for differing mixes
+
+Tracks with two or more channels SHALL also yield a side envelope (left minus right, 20 ms log
+energy) from the same decode pass, dropped when it is more than 30 dB below the mix. A fine probe
+the mix cannot place near the line SHALL be measured on the side envelope (when both tracks have
+one) and be confident there only with r >= 0.4 and peak ratio >= 1.3; each probe SHALL record its
+feature (`mix` or `side`). The wide search SHALL use the mix only.
+
+#### Scenario: Older German mix on a remixed disc
+- **WHEN** the dub comes from a stereo stream of an older mix and the mix envelope places 229 of
+  1369 probes
+- **THEN** the side places about 200 more, on the same offset curve
+
+#### Scenario: Matching mixes are unchanged
+- **WHEN** the mix envelope places the probes (Southpaw, The Wild Robot)
+- **THEN** the side adds no probe and the analysis is the same as without it
 
 ### Requirement: Scenes cut or added are found
 
@@ -59,8 +115,8 @@ Fine probes that cannot be placed within ±2 s of the coarse line SHALL be searc
 
 ### Requirement: False levels are pruned
 
-A level whose stretch correlates better (by 0.05) under a neighbouring level's offset SHALL be
-merged into that neighbour.
+A segment whose stretch correlates better (by 0.05) under a neighbouring segment's offset SHALL lose
+its probes, and the partition SHALL run again.
 
 #### Scenario: Repetitive credits music
 - **WHEN** a few probes lock onto music one period off between two segments with the same offset

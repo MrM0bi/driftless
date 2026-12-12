@@ -54,7 +54,11 @@ one output.
 ### Requirement: Analysis with spots to check
 
 The analysis step SHALL show per donor the speed, segments, residual statistics and stretches
-without dub, with that donor's nudge (whole dub, and per segment in a list) and single-offset switch, the gap-filling switch, and a
+without dub (drifting segments with their offset at both ends), with that donor's nudge (whole
+dub, and per segment in a list), its sensitivity slider (one offset … every change) and drift choice
+(auto, off, always) with "Use the defaults" when it has its own, an "Analysis settings" section
+(the defaults for every donor, measurements per segment, shortest segment, measurement confidence,
+interval and window; the last three need a new analysis), the gap-filling switch, and a
 "To check" list: cut scenes placed only to more
 than ±0.5 s (warning), cut scenes placed by the picture, and short segments. Choosing an entry SHALL
 move the player there and play.
@@ -118,8 +122,8 @@ The output step SHALL show the file (name, folder, Save as), the tracks in outpu
 with a grip per row that drags a track to another place among those of its kind (a line shows where it lands), a "default" switch per audio track and, per track (target and added), a language combo box
 (type-to-filter, Enter picks; known languages and Undetermined) and an editable title, the expected
 size of each added audio track, the audio format (every codec with what the added audio would come
-to; choices the plan refuses greyed out), the muxer and threshold, more options on request (muxer, threshold, strict interleaving, removing chapters or attachments), and Mux + verify, asking before replacing an existing file. The result SHALL show
-PASS/FAIL, one line per added audio track, the fixes driftless applied and the muxer's warnings,
+to; choices the plan refuses greyed out), the muxer and threshold, more options on request (muxer, threshold, strict interleaving, keeping a failed output as `*.FAILED.mkv` (remembered), removing chapters or attachments), and Mux + verify, asking before replacing an existing file. The result SHALL show
+PASS, UNVERIFIED (amber: written, but a track's sync could not be measured) or FAIL, one line per added audio track, the fixes driftless applied and the muxer's warnings,
 the failed checks, on request every check, and before
 and after: the target's tracks and size next to the written file's (probed), removed and new tracks
 marked; then Open folder or Next film.

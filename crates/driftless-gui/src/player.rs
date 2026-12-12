@@ -779,12 +779,10 @@ fn route_dub(
     stop: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let dp = &d.plan;
-    let ds = d.donor.audio.get(d.track).ok_or_else(|| anyhow::anyhow!("no donor track"))?;
     // Earliest stretched-donor time the window can read (largest offset, crossfade margin).
     let max_off = dp.segments.iter().map(|s| s.offset).fold(f64::MIN, f64::max);
     let m0 = (start - max_off - 0.5).max(0.0);
-    let mut dec =
-        mux::decoder(tools, &d.donor.path, d.track, dp.speed, ds.sample_rate, rate, 2, Some(m0 * dp.speed.factor))?;
+    let mut dec = mux::decoder(tools, &d.donor, d.track, dp.speed, rate, 2, Some(m0 * dp.speed.factor))?;
     let mut fill = if dp.fill { Some(mux::ref_decoder(tools, target, ref_track, rate, 2, Some(start))?) } else { None };
     let r = rate as f64;
     let w = Window {

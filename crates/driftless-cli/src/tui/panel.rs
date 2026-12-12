@@ -3,11 +3,13 @@
 
 use super::theme::{self, bold, fg};
 use super::{App, EditTarget};
+use driftless_core::fit::DriftMode;
 use driftless_core::lang;
 use driftless_core::plan::{Codec, Kind, Muxer, Source};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
 use driftless_core::session::{DefaultPick, Mode, Phase, Session, Step};
+use driftless_core::verify::Verdict;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -23,7 +25,14 @@ pub enum Item {
     Act(Act),
     /// A donor's nudge: whole dub (`None`) or one segment.
     Nudge(usize, Option<usize>),
-    Linear(usize),
+    /// Segment settings: of a donor (`Some`) or the defaults (`None`). - + change, 0 resets.
+    Sensitivity(Option<usize>),
+    /// Space cycles auto / off / always.
+    Drift(Option<usize>),
+    /// Open or close the analysis settings.
+    AnalysisSettings,
+    /// Advanced analysis numbers (- + change, 0 resets).
+    Advanced(Adv),
     /// Open or close a donor's segment list.
     Segments(usize),
     Fill,
@@ -36,6 +45,7 @@ pub enum Item {
     Muxer,
     Threshold,
     Strict,
+    KeepFailed,
     DropChapters,
     DropAttachments,
     More,
@@ -49,6 +59,16 @@ pub enum Item {
     Pair(usize),
     /// Hide an optional installation notice (by check name).
     HideNotice(String),
+}
+
+/// The advanced analysis numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adv {
+    MinProbes,
+    MinLength,
+    MinConfidence,
+    ProbeStep,
+    ProbeWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -590,6 +610,11 @@ fn batch(p: &mut P, app: &App) {
         vec![seg("original audio", fg(theme::FAINT))],
         Some(Item::Fill),
     );
+    p.row(
+        vec![tick(s.settings.keep_failed), seg("Keep failed outputs", fg(theme::TEXT))],
+        vec![seg("*.FAILED.mkv", fg(theme::FAINT))],
+        Some(Item::KeepFailed),
+    );
 
     p.blank();
     if s.phase == Phase::Batch {
@@ -849,10 +874,99 @@ fn short_dir(d: &str, n: usize) -> String {
     if c.len() <= n { d.to_string() } else { format!("…{}", c[c.len() - n + 1..].iter().collect::<String>()) }
 }
 
+/// `[━━━●───]` for a value in 0..1.
+fn gauge(v: f64, w: usize) -> String {
+    let k = (v.clamp(0.0, 1.0) * (w - 1) as f64).round() as usize;
+    (0..w)
+        .map(|i| {
+            if i == k {
+                '●'
+            } else if i < k {
+                '━'
+            } else {
+                '─'
+            }
+        })
+        .collect()
+}
+
+pub fn drift_word(d: DriftMode) -> &'static str {
+    match d {
+        DriftMode::Auto => "auto",
+        DriftMode::Off => "off",
+        DriftMode::On => "always",
+    }
+}
+
+/// Sensitivity and drift rows for donor `i` (`None`: the defaults) inside a card.
+fn seg_rows(p: &mut P, s: &Session, i: Option<usize>, line: Color) {
+    let (so, note) = match i {
+        Some(i) => match s.donors[i].seg {
+            Some(o) => (o, "own · 0 default"),
+            None => (s.settings.analysis.seg, "default · - +"),
+        },
+        None => (s.settings.analysis.seg, "- + · 0 resets"),
+    };
+    p.card_row(
+        vec![
+            seg("Sensitivity ", fg(theme::MUTED)),
+            seg(gauge(so.sensitivity, 11), fg(theme::ACCENT)),
+            seg(format!(" {:.2}", so.sensitivity), fg(theme::TEXT)),
+        ],
+        vec![seg(note, fg(theme::FAINT))],
+        Some(Item::Sensitivity(i)),
+        line,
+    );
+    p.card_row(
+        vec![seg("Drift       ", fg(theme::MUTED)), seg(format!("‹ {} ›", drift_word(so.drift)), fg(theme::TEXT))],
+        vec![seg("Space", fg(theme::FAINT))],
+        Some(Item::Drift(i)),
+        line,
+    );
+}
+
+/// The analysis defaults and advanced numbers (folded).
+fn analysis_settings(p: &mut P, app: &App) {
+    let s = &app.s;
+    let a = &s.settings.analysis;
+    p.row(
+        vec![seg(
+            format!("Analysis: sensitivity {:.2} · drift {}", a.seg.sensitivity, drift_word(a.seg.drift)),
+            fg(theme::MUTED),
+        )],
+        vec![seg(if app.analysis_open { "▾" } else { "▸" }, fg(theme::ACCENT))],
+        Some(Item::AnalysisSettings),
+    );
+    if !app.analysis_open {
+        return;
+    }
+    let line = theme::LINE;
+    p.card_top(vec![seg("defaults for every donor", fg(theme::MUTED))], vec![], line, None);
+    p.card_text("Sensitivity: 0 one offset … 1 every change", fg(theme::FAINT), line);
+    seg_rows(p, s, None, line);
+    let rows = [
+        (Adv::MinProbes, "Per segment  ", format!("{}+ measurements", a.seg.min_probes), "- +"),
+        (Adv::MinLength, "Shortest     ", format!("{:.0} s", a.seg.min_length), "- +"),
+        (Adv::MinConfidence, "Confidence   ", format!("{:.2}", a.min_confidence), "re-analyze"),
+        (Adv::ProbeStep, "Measure every", format!("{:.0} s", a.probe_step), "re-analyze"),
+        (Adv::ProbeWindow, "Window       ", format!("{:.0} s", a.probe_window), "re-analyze"),
+    ];
+    for (k, label, value, note) in rows {
+        p.card_row(
+            vec![seg(label, fg(theme::MUTED)), seg(format!(" {value}"), fg(theme::TEXT))],
+            vec![seg(note, fg(theme::FAINT))],
+            Some(Item::Advanced(k)),
+            line,
+        );
+    }
+    p.card_bottom(line);
+}
+
 fn analysis(p: &mut P, app: &App) {
     let s = &app.s;
     let busy = s.busy();
     p.heading("Analysis");
+    analysis_settings(p, app);
     let missing: Vec<usize> = s.active_donors().into_iter().filter(|&i| s.donors[i].analysis.is_none()).collect();
     if !missing.is_empty() {
         let names: Vec<String> = missing.iter().map(|i| format!("D{}", i + 1)).collect();
@@ -879,9 +993,15 @@ fn analysis(p: &mut P, app: &App) {
             None,
         );
         let segs = a.segments.len();
-        let what = if segs > 1 { format!("{segs} segments") } else { format!("one offset, {:+.3} s", a.offset) };
+        let drifting = a.segments.iter().filter(|s| s.drift != 0.0).count();
+        let what = match (segs, drifting) {
+            (1, 0) => format!("one offset, {:+.3} s", a.segments[0].offset),
+            (1, _) => format!("one drifting offset, {:+.3} s", a.segments[0].offset),
+            (n, 0) => format!("{n} segments"),
+            (n, k) => format!("{n} segments, {k} drifting"),
+        };
         p.card_text(&format!("Speed {}, {what}", a.speed.describe()), fg(theme::TEXT), line);
-        let st = if segs > 1 && !d.linear { &a.stats } else { &a.linear_stats };
+        let st = &a.stats;
         p.card_text(
             &format!(
                 "median {:.1} ms · p95 {:.1} ms · {:.0} % in tolerance",
@@ -924,15 +1044,11 @@ fn analysis(p: &mut P, app: &App) {
             Some(nudge),
             line,
         );
-        if segs > 1 {
-            p.card_row(
-                vec![tick(d.linear), seg("One offset only", fg(theme::MUTED))],
-                vec![seg("for diagnosis", fg(theme::FAINT))],
-                Some(Item::Linear(i)),
-                line,
-            );
+        seg_rows(p, s, Some(i), line);
+        if s.resegmenting() {
+            p.card_text("updating the segments …", fg(theme::FAINT), line);
         }
-        if segs > 1 && !d.linear {
+        if segs > 1 {
             let open = app.expanded.contains(&i);
             let nudged = d.segment_nudges_ms.iter().filter(|x| **x != 0.0).count();
             let extra = if nudged > 0 { format!(" · {nudged} nudged") } else { String::new() };
@@ -956,7 +1072,14 @@ fn analysis(p: &mut P, app: &App) {
                         vec![
                             seg(format!("{:>2}  ", k + 1), fg(theme::FAINT)),
                             seg(format!("{} – {}  ", hms(sg.start), hms(sg.end)), fg(theme::TEXT_2)),
-                            seg(format!("{:+.3} s", sg.offset), fg(theme::MUTED)),
+                            seg(
+                                if sg.drift == 0.0 {
+                                    format!("{:+.3} s", sg.offset)
+                                } else {
+                                    format!("{:+.3}→{:+.3} s", sg.offset, sg.at(sg.end))
+                                },
+                                fg(theme::MUTED),
+                            ),
                         ],
                         vec![value],
                         Some(Item::Nudge(i, Some(k))),
@@ -1185,6 +1308,12 @@ fn output(p: &mut P, app: &App) {
             line,
         );
         p.card_row(
+            vec![tick(s.settings.keep_failed), seg("Keep a failed output", fg(theme::TEXT))],
+            vec![seg("*.FAILED.mkv", fg(theme::FAINT))],
+            Some(Item::KeepFailed),
+            line,
+        );
+        p.card_row(
             vec![tick(s.drop_chapters), seg("Remove chapters", fg(theme::TEXT))],
             vec![],
             Some(Item::DropChapters),
@@ -1226,10 +1355,10 @@ fn output(p: &mut P, app: &App) {
 }
 
 fn result_card(p: &mut P, app: &App, r: &driftless_core::pipeline::MuxResult) {
-    let (line, badge, bg, word) = if r.pass {
-        (theme::GOOD, theme::GOOD, theme::GOOD_BG, " PASS ")
-    } else {
-        (theme::BAD, theme::BAD, theme::BAD_BG, " FAIL ")
+    let (line, badge, bg, word) = match r.verdict {
+        Verdict::Pass => (theme::GOOD, theme::GOOD, theme::GOOD_BG, " PASS "),
+        Verdict::Unverified => (theme::WARN, theme::WARN, theme::WARN_BG, " UNVERIFIED "),
+        Verdict::Fail => (theme::BAD, theme::BAD, theme::BAD_BG, " FAIL "),
     };
     let start = p.rows.len();
     p.card_top(
@@ -1238,16 +1367,25 @@ fn result_card(p: &mut P, app: &App, r: &driftless_core::pipeline::MuxResult) {
         line,
         None,
     );
-    let what = match (&r.file, r.pass) {
-        (Some(f), true) => {
+    let what = match (&r.file, r.verdict) {
+        (Some(f), Verdict::Pass) => {
             format!("{} written", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
         }
-        (Some(f), false) => format!("kept as {}", f.display()),
+        (Some(f), Verdict::Unverified) => format!(
+            "{} written; the sync could not be measured, check it by ear",
+            f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        ),
+        (Some(f), Verdict::Fail) => format!("kept as {}", f.display()),
         (None, _) => "nothing written".to_string(),
     };
     p.card_text(&what, fg(theme::TEXT), line);
     for t in &r.verification.tracks {
-        p.card_text(&format!("{}: {}", t.label, t.detail), fg(if t.pass { theme::TEXT_2 } else { theme::BAD }), line);
+        let c = match (t.pass, t.measured) {
+            (true, _) => theme::TEXT_2,
+            (false, false) => theme::WARN_TEXT,
+            (false, true) => theme::BAD,
+        };
+        p.card_text(&format!("{}: {}", t.label, t.detail), fg(c), line);
     }
     let failed: Vec<&str> = r.verification.checks.iter().filter(|c| !c.pass).map(|c| c.name.as_str()).collect();
     if failed.is_empty() {

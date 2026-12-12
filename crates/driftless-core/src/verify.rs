@@ -1,13 +1,12 @@
 //! Verify a muxed output: re-measure every added audio track against the target's reference track
 //! along the whole runtime, and check the container (tracks, tags, duration, interleaving).
 
-use crate::analyze::{AnalyzeOptions, Probe, ResidualStats, fine_probes, residual_stats};
+use crate::analyze::{AnalyzeOptions, Probe, ResidualStats, fine_probes, probe_features, residual_stats};
 use crate::decode;
-use crate::features::detrend;
 use crate::plan::{Kind, Plan, Source, TrackId};
 use crate::probe::{MediaInfo, probe};
 use crate::{Progress, Tools, lang};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::Path;
 
@@ -27,6 +26,9 @@ pub struct TrackCheck {
     pub output_track: usize,
     /// Offset the track is expected to have (its donor's nudge).
     pub expected_offset: f64,
+    /// Enough confident probes to judge the sync.
+    pub measured: bool,
+    /// Measured and in sync.
     pub pass: bool,
     pub detail: String,
     pub stats: ResidualStats,
@@ -35,12 +37,82 @@ pub struct TrackCheck {
     pub probes: Vec<Probe>,
 }
 
+/// Outcome of a verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Every check passes and every added track measured in sync.
+    Pass,
+    /// Every check passes and no track measured out of sync, but at least one track had too few
+    /// confident probes to judge (the releases share too little sound). The output is kept.
+    Unverified,
+    Fail,
+}
+
+impl Verdict {
+    /// From the container checks and the per-track sync checks.
+    pub fn of(checks: &[Check], tracks: &[TrackCheck]) -> Verdict {
+        let measured_ok = tracks.iter().all(|t| t.pass || !t.measured);
+        if !checks.iter().all(|c| c.pass) || !measured_ok {
+            Verdict::Fail
+        } else if tracks.iter().all(|t| t.measured) {
+            Verdict::Pass
+        } else {
+            Verdict::Unverified
+        }
+    }
+
+    /// `PASS`, `UNVERIFIED`, `FAIL`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Verdict::Pass => "PASS",
+            Verdict::Unverified => "UNVERIFIED",
+            Verdict::Fail => "FAIL",
+        }
+    }
+
+    /// CLI exit code: 0 pass, 3 unverified, 2 fail.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Verdict::Pass => 0,
+            Verdict::Unverified => 3,
+            Verdict::Fail => 2,
+        }
+    }
+
+    /// The output is kept under its name (pass or unverified).
+    pub fn keeps(self) -> bool {
+        self != Verdict::Fail
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Verification {
+    pub verdict: Verdict,
+    /// `verdict == Pass`.
     pub pass: bool,
     pub threshold_ms: f64,
     pub checks: Vec<Check>,
     pub tracks: Vec<TrackCheck>,
+}
+
+/// A track is measurable with at least this many confident probes, found in at least this share
+/// of the film's `COVERAGE_WINDOW`-second stretches.
+pub const MIN_CONFIDENT: usize = 20;
+pub const MIN_COVERAGE: f64 = 0.75;
+pub const COVERAGE_WINDOW: f64 = 600.0;
+
+/// Share of the `COVERAGE_WINDOW` stretches of `[0, duration]` holding a confident probe.
+pub fn coverage(probes: &[Probe], duration: f64) -> f64 {
+    let n = (duration / COVERAGE_WINDOW).ceil().max(1.0) as usize;
+    let mut hit = vec![false; n];
+    for p in probes.iter().filter(|p| p.confident) {
+        let k = (p.target_time / COVERAGE_WINDOW).floor();
+        if k >= 0.0 && (k as usize) < n {
+            hit[k as usize] = true;
+        }
+    }
+    hit.iter().filter(|h| **h).count() as f64 / n as f64
 }
 
 /// Minimum share of confident probes within the threshold.
@@ -185,8 +257,8 @@ pub fn verify(
     for e in &exp.new_audio {
         tracks.push(measure(tools, output, &out, target, e, threshold_ms, cache, progress)?);
     }
-    let pass = checks.iter().all(|c| c.pass) && tracks.iter().all(|t| t.pass);
-    Ok(Verification { pass, threshold_ms, checks, tracks })
+    let verdict = Verdict::of(&checks, &tracks);
+    Ok(Verification { verdict, pass: verdict == Verdict::Pass, threshold_ms, checks, tracks })
 }
 
 /// Re-measure one added track against the target reference along the whole runtime.
@@ -205,18 +277,24 @@ fn measure(
         anyhow::bail!("{} has no audio track {}", output.display(), e.output_track);
     }
     progress.stage("verifying: target reference audio");
-    let env_ref = decode::envelope(tools, &target.path, e.ref_track, target.duration, cache, progress)?;
+    let env_ref = decode::envelope(
+        tools,
+        &target.path,
+        target.audio.get(e.ref_track).context("target has no such reference track")?,
+        target.duration,
+        cache,
+        progress,
+    )?;
     progress.stage(&format!("verifying: {}", e.label));
-    let env_new = decode::envelope(tools, output, e.output_track, out.duration, None, progress)?;
+    let env_new = decode::envelope(tools, output, &out.audio[e.output_track], out.duration, None, progress)?;
     let opts = AnalyzeOptions {
         search_margin: 1.0,
         wide_margin: 0.0,
         tolerance: threshold_ms / 1000.0,
         ..AnalyzeOptions::default()
     };
-    let ft = detrend(&env_ref.data, 250);
-    let fn_ = detrend(&env_new.data, 250);
-    let mut probes = fine_probes(&ft, &fn_, 1.0, -e.offset, &opts, progress);
+    let features = probe_features(&env_ref, &env_new, 1.0);
+    let mut probes = fine_probes(&features, 1.0, -e.offset, &opts, progress);
     for p in probes.iter_mut() {
         // A per-segment nudge shows up as that segment's residual; it is intended.
         p.residual += e.extra_at(p.target_time);
@@ -224,7 +302,10 @@ fn measure(
         p.inlier = p.confident && p.residual.abs() <= opts.tolerance;
     }
     let stats = residual_stats(&probes, opts.tolerance, |p| p.residual);
-    let enough = stats.confident >= 20.max(probes.len() / 4);
+    // Measurable: enough confident probes, spread over the film (not a share of all probes: The
+    // Two Towers had 15 % confident, in every 10-minute stretch, and those were in sync).
+    let coverage = coverage(&probes, target.duration);
+    let enough = stats.confident >= MIN_CONFIDENT && coverage >= MIN_COVERAGE;
     let synced = stats.within_tolerance >= MIN_WITHIN && stats.median_abs_ms <= threshold_ms / 2.0;
     let detail = if enough {
         format!(
@@ -237,7 +318,13 @@ fn measure(
             stats.probes
         )
     } else {
-        format!("not measurable: {} of {} probes confident", stats.confident, stats.probes)
+        format!(
+            "not measurable: {} of {} probes confident, in {:.0}% of the film's 10-minute stretches \
+             (too little shared sound to judge the sync)",
+            stats.confident,
+            stats.probes,
+            coverage * 100.0
+        )
     };
     let mut worst: Vec<Probe> =
         probes.iter().filter(|p| p.confident && p.residual.abs() * 1000.0 > threshold_ms).cloned().collect();
@@ -247,6 +334,7 @@ fn measure(
         label: e.label.clone(),
         output_track: e.output_track,
         expected_offset: e.offset,
+        measured: enough,
         pass: enough && synced,
         detail,
         stats,
@@ -398,5 +486,52 @@ mod tests {
         let (lag, n) = interleave_lag(csv, 0, &[2]);
         assert_eq!(n, 2);
         assert!((lag - 1.5).abs() < 1e-9);
+    }
+
+    fn track(measured: bool, pass: bool) -> TrackCheck {
+        TrackCheck {
+            label: String::new(),
+            output_track: 1,
+            expected_offset: 0.0,
+            measured,
+            pass,
+            detail: String::new(),
+            stats: ResidualStats::default(),
+            worst: vec![],
+            probes: vec![],
+        }
+    }
+
+    #[test]
+    fn coverage_counts_ten_minute_stretches() {
+        let probe = |t: f64, confident: bool| Probe {
+            donor_time: t,
+            target_time: t,
+            offset: 0.0,
+            residual: 0.0,
+            segment_residual: 0.0,
+            r: 0.5,
+            ratio: 2.0,
+            confident,
+            inlier: confident,
+            feature: Default::default(),
+        };
+        // 40 minutes: stretches 0, 1 and 3 have a confident probe, stretch 2 only an unsure one.
+        let p = vec![probe(30.0, true), probe(700.0, true), probe(1300.0, false), probe(2000.0, true)];
+        assert!((coverage(&p, 2400.0) - 0.75).abs() < 1e-9);
+        // Everything inside the credits: little coverage however many probes.
+        let credits: Vec<Probe> = (0..300).map(|k| probe(13000.0 + k as f64 * 3.0, true)).collect();
+        assert!(coverage(&credits, 14000.0) < 0.15);
+    }
+
+    #[test]
+    fn unmeasurable_tracks_make_the_output_unverified() {
+        let ok = vec![Check { name: "tracks".into(), pass: true, detail: String::new() }];
+        let bad = vec![Check { name: "tracks".into(), pass: false, detail: String::new() }];
+        assert_eq!(Verdict::of(&ok, &[track(true, true)]), Verdict::Pass);
+        assert_eq!(Verdict::of(&ok, &[track(true, true), track(false, false)]), Verdict::Unverified);
+        assert_eq!(Verdict::of(&ok, &[track(true, false), track(false, false)]), Verdict::Fail);
+        assert_eq!(Verdict::of(&bad, &[track(false, false)]), Verdict::Fail);
+        assert!(Verdict::Unverified.keeps() && !Verdict::Fail.keeps());
     }
 }

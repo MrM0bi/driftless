@@ -8,6 +8,7 @@ use super::{App, Hit, Popup};
 use driftless_core::batch::{Match, Status};
 use driftless_core::report::hms;
 use driftless_core::session::{self, Drift, Mode, Phase, Step};
+use driftless_core::verify::Verdict;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
@@ -167,11 +168,15 @@ fn header(buf: &mut Buffer, app: &mut App, r: Rect) {
         }
         v
     } else if let Some(res) = &app.s.result {
-        let mut v = vec![if res.pass {
-            (" PASS ".to_string(), Style::new().fg(theme::ON_ACCENT).bg(theme::GOOD).add_modifier(Modifier::BOLD))
-        } else {
-            (" FAIL ".to_string(), Style::new().fg(theme::ON_ACCENT).bg(theme::BAD).add_modifier(Modifier::BOLD))
-        }];
+        let c = match res.verdict {
+            Verdict::Pass => theme::GOOD,
+            Verdict::Unverified => theme::WARN,
+            Verdict::Fail => theme::BAD,
+        };
+        let mut v = vec![(
+            format!(" {} ", res.verdict.word()),
+            Style::new().fg(theme::ON_ACCENT).bg(c).add_modifier(Modifier::BOLD),
+        )];
         for t in &res.verification.tracks {
             v.push((format!("  {}", t.label), fg(theme::TEXT_2)));
         }
@@ -354,6 +359,7 @@ pub fn status_word(row: &session::BatchRow) -> (&'static str, Style) {
         None => ("waiting", theme::chip()),
         Some(o) => match o.status {
             Status::Pass => ("PASS", solid(theme::GOOD)),
+            Status::Unverified => ("UNVERIFIED", solid(theme::WARN)),
             Status::Fail => ("FAIL", solid(theme::BAD)),
             Status::Error => ("error", Style::new().fg(theme::BAD).bg(theme::BAD_BG)),
             Status::Skip => ("skipped", theme::chip()),
@@ -431,7 +437,7 @@ fn pair_detail(buf: &mut Buffer, app: &mut App, r: Rect) {
         put(buf, r.x, y, &l, fg(c));
         y += 1;
     }
-    if let (Some(out), Status::Pass) = (&o.output, o.status) {
+    if let (Some(out), Status::Pass | Status::Unverified) = (&o.output, o.status) {
         put(buf, r.x, y, &cut(&out.display().to_string(), w), fg(theme::FAINT));
         y += 1;
     }
@@ -757,7 +763,7 @@ fn timeline(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
                 // Segment edges as splice marks; the nudged segment banded.
                 if let Some(an) = &d.analysis {
-                    if let (Some((fi, Some(k))), true) = (focus, !d.linear) {
+                    if let Some((fi, Some(k))) = focus {
                         if fi == i {
                             if let Some(sg) = an.segments.get(k) {
                                 let a = m.col(sg.start.max(app.view.0)).unwrap_or(m.x0);
@@ -769,12 +775,10 @@ fn timeline(buf: &mut Buffer, app: &mut App, r: Rect) {
                             }
                         }
                     }
-                    if !d.linear {
-                        for sg in an.segments.iter().skip(1) {
-                            if let Some(cc) = m.col(sg.start) {
-                                put(buf, cc, ly, "╷", fg(theme::TEXT_2));
-                                put(buf, cc, ly + 1, "│", fg(theme::TEXT_2));
-                            }
+                    for sg in an.segments.iter().skip(1) {
+                        if let Some(cc) = m.col(sg.start) {
+                            put(buf, cc, ly, "╷", fg(theme::TEXT_2));
+                            put(buf, cc, ly + 1, "│", fg(theme::TEXT_2));
                         }
                     }
                 }
@@ -909,11 +913,11 @@ fn plot_drift(
     };
     let after = !d.after.is_empty();
     // Levels: a line across each segment (off-scale ones at the edge).
-    for &(s0, s1, v) in &d.levels {
+    for &(s0, s1, v0, v1) in &d.levels {
         let n = ((s1 - s0) / span * (w * 2) as f64).ceil().max(1.0) as usize;
         for k in 0..=n {
-            let t = s0 + (s1 - s0) * k as f64 / n as f64;
-            dot(t, v, if after { theme::LEVEL } else { c }, 1);
+            let f = k as f64 / n as f64;
+            dot(s0 + (s1 - s0) * f, v0 + (v1 - v0) * f, if after { theme::LEVEL } else { c }, 1);
         }
     }
     for &(t, v) in &d.before {
@@ -964,13 +968,22 @@ fn plot_drift(
         }
     }
     // Level labels above their line (or at the edge when off scale).
-    for &(s0, s1, v) in &d.levels {
+    for &(s0, s1, v0, v1) in &d.levels {
         let a = m.col(s0.max(view.0)).unwrap_or(m.x0);
         let b = m.col(s1.min(view.1)).unwrap_or(m.x0 + m.w - 1);
         if b <= a {
             continue;
         }
-        let txt = if v.abs() >= 1000.0 { format!("{:+.1} s", v / 1000.0) } else { format!("{v:+.0} ms") };
+        let zero = |v: f64| if v.abs() < 0.5 { 0.0 } else { v };
+        let (v0, v1) = (zero(v0), zero(v1));
+        let v = v0.max(v1);
+        let txt = if v0 != v1 {
+            format!("{v0:+.0}→{v1:+.0} ms")
+        } else if v.abs() >= 1000.0 {
+            format!("{:+.1} s", v / 1000.0)
+        } else {
+            format!("{v:+.0} ms")
+        };
         let (txt, yy) = if v > hi {
             (format!("↑ {txt}"), r.y)
         } else if v < lo {

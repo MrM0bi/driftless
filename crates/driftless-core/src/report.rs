@@ -241,7 +241,14 @@ pub fn verification_lines(v: &Verification) -> Vec<String> {
         l.push(format!("  [{}] {:<14} {}", if c.pass { " ok " } else { "FAIL" }, c.name, c.detail));
     }
     for t in &v.tracks {
-        l.push(format!("  [{}] sync {:<9} {}", if t.pass { " ok " } else { "FAIL" }, t.label, t.detail));
+        let mark = if t.pass {
+            " ok "
+        } else if t.measured {
+            "FAIL"
+        } else {
+            " ?? "
+        };
+        l.push(format!("  [{mark}] sync {:<9} {}", t.label, t.detail));
         if !t.worst.is_empty() {
             l.push("         worst probes:".into());
             for p in t.worst.iter().take(5) {

@@ -103,11 +103,22 @@ with 10 ms crossfades at segment changes; silence where the donor has no audio.
 - **WHEN** a segment offset is negative
 - **THEN** the donor's leading audio is dropped rather than delayed
 
+### Requirement: Encoder priming is left to the player
+
+The router SHALL write from target frame 0 and leave the encoder's signalled priming to the player.
+Every decode (analysis, rendering, verification, previews from the start) SHALL trim the priming
+when the installed ffmpeg keeps it, measured once per process, so the result does not depend on the
+ffmpeg version.
+
+#### Scenario: AAC dub with ffmpeg 8 and ffmpeg 9
+- **WHEN** an AAC dub is muxed and verified with ffmpeg 9.1, and the file verified again with 8.0
+- **THEN** both measure the same median (0.3 ms on Southpaw) and pass
+
 ### Requirement: No unverified output is left behind
 
 The mux SHALL write to a hidden `.<name>.partial.mkv` file and rename it to the output only after verification
-passed; on failure it SHALL delete the partial file unless `--keep-failed` is given (then
-`*.FAILED.mkv`), and SHALL exit with code 2.
+passed or was unverified (a track's sync not measurable); on failure it SHALL delete the partial
+file unless keeping failed outputs is chosen (then `*.FAILED.mkv`), and SHALL exit with code 2.
 
 #### Scenario: Verification fails
 - **WHEN** verification fails without `--keep-failed`

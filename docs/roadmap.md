@@ -36,5 +36,8 @@
 
 ## Open ideas
 
+- ~~**Sloped segments**~~ (drift inside a segment): done Dec 2026 (`fit::partition`, drifting
+  segments rendered by fractional reads).
+
 - ~~**Center-free analysis downmix**~~ (remuxy): tried 2026-12-10, rejected: fewer confident
   measurements on both test sets (numbers in `docs/algorithm.md`, Features).

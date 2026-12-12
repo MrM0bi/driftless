@@ -53,13 +53,23 @@ fn known_label(r: Rational) -> Option<&'static str> {
     known_speeds().into_iter().find(|(k, _)| *k == r).map(|(_, l)| l)
 }
 
-/// One stretch of the target timeline fed from the (stretched) donor with a constant offset.
-/// `target_time = donor_time / speed + offset`.
+/// One stretch of the target timeline fed from the (stretched) donor along an offset line.
+/// `target_time = donor_time / speed + offset + drift * (target_time - start)`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlanSegment {
     /// Start on the target timeline (seconds); the segment runs until the next one starts.
     pub start: f64,
+    /// Offset at `start`.
     pub offset: f64,
+    /// Change of the offset per second of target time (0: constant).
+    #[serde(default)]
+    pub drift: f64,
+}
+
+impl PlanSegment {
+    pub fn at(&self, t: f64) -> f64 {
+        self.offset + self.drift * (t - self.start)
+    }
 }
 
 /// Codec of the added track.
@@ -421,28 +431,25 @@ pub struct Plan {
 }
 
 impl DonorPlan {
-    /// Offset of the segment playing at `target_time`.
+    /// Offset at `target_time` (the segment playing there, its drift included).
     pub fn offset_at(&self, target_time: f64) -> f64 {
-        let mut off = self.segments.first().map(|s| s.offset).unwrap_or(0.0);
-        for s in &self.segments {
-            if s.start <= target_time {
-                off = s.offset;
-            }
-        }
-        off
+        let seg = self.segments.iter().rev().find(|s| s.start <= target_time).or(self.segments.first());
+        seg.map(|s| s.at(target_time)).unwrap_or(0.0)
     }
 
-    /// Piecewise map from donor time to target time, as `(donor_start, offset)` runs:
-    /// `target = donor / speed + offset` for donor times from `donor_start` on.
-    pub fn donor_runs(&self) -> Vec<(f64, f64)> {
+    /// Piecewise map from donor time to target time, as `(donor_start, scale, offset)` runs:
+    /// `target = donor * scale + offset` for donor times from `donor_start` on.
+    pub fn donor_runs(&self) -> Vec<(f64, f64, f64)> {
         let s = self.speed.factor;
-        let mut runs: Vec<(f64, f64)> = Vec::new();
+        let mut runs: Vec<(f64, f64, f64)> = Vec::new();
         for (i, seg) in self.segments.iter().enumerate() {
             let d = if i == 0 { f64::NEG_INFINITY } else { (seg.start - seg.offset) * s };
+            // t = (d / s + offset - drift * start) / (1 - drift)
+            let k = 1.0 - seg.drift;
             // Overlapping donor ranges (donor material played twice): the later segment wins
             // from where it starts.
             runs.retain(|r| r.0 < d);
-            runs.push((d, seg.offset));
+            runs.push((d, 1.0 / (s * k), (seg.offset - seg.drift * seg.start) / k));
         }
         runs
     }
@@ -450,8 +457,14 @@ impl DonorPlan {
     /// Target time where donor time `d` plays.
     pub fn donor_to_target(&self, d: f64) -> f64 {
         let runs = self.donor_runs();
-        let off = runs.iter().rev().find(|r| d >= r.0).or(runs.first()).map(|r| r.1).unwrap_or(0.0);
-        d / self.speed.factor + off
+        let (scale, off) = runs
+            .iter()
+            .rev()
+            .find(|r| d >= r.0)
+            .or(runs.first())
+            .map(|r| (r.1, r.2))
+            .unwrap_or((1.0 / self.speed.factor, 0.0));
+        d * scale + off
     }
 }
 
@@ -715,15 +728,20 @@ fn donor_plan(
     o: &PlanOptions,
 ) -> anyhow::Result<DonorPlan> {
     use anyhow::bail;
-    let mut segments: Vec<PlanSegment> = if !dopt.linear && a.segments.len() > 1 {
-        a.segments
-            .iter()
-            .enumerate()
-            .map(|(i, s)| PlanSegment { start: if i == 0 { 0.0 } else { s.start }, offset: s.offset })
-            .collect()
-    } else {
-        vec![PlanSegment { start: 0.0, offset: a.offset }]
-    };
+    let mut segments: Vec<PlanSegment> =
+        if !dopt.linear && (a.segments.len() > 1 || a.segments.iter().any(|s| s.drift != 0.0)) {
+            a.segments
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    // The first segment starts at 0 (its line extended back).
+                    let start = if i == 0 { 0.0 } else { s.start };
+                    PlanSegment { start, offset: s.at(start), drift: s.drift }
+                })
+                .collect()
+        } else {
+            vec![PlanSegment { start: 0.0, offset: a.offset, drift: 0.0 }]
+        };
     let mut segment_nudges = vec![0.0; segments.len()];
     if segments.len() > 1 {
         for (k, n) in dopt.segment_nudges.iter().enumerate().take(segments.len()) {
@@ -749,7 +767,8 @@ fn donor_plan(
     }
     gaps.retain(|g| g.end - g.start > crate::analyze::GAP_MIN);
     let fill = !o.no_fill && !gaps.is_empty();
-    let copy_ok = a.speed.is_one() && segments.len() == 1 && segments[0].offset >= 0.0 && !fill;
+    let drifts = segments.iter().any(|s| s.drift != 0.0);
+    let copy_ok = a.speed.is_one() && segments.len() == 1 && !drifts && segments[0].offset >= 0.0 && !fill;
 
     let audio_tracks = match &dopt.audio {
         Some(l) => pick_list(Some(l), donor.audio.len(), &format!("donor {} audio", i + 1))?,
@@ -765,8 +784,8 @@ fn donor_plan(
             Some(Codec::Copy) if !copyable => bail!("{} audio cannot be stream-copied into Matroska", ds.codec),
             Some(Codec::Copy) if !copy_ok => {
                 bail!(
-                    "copy needs speed 1, one segment, a non-negative offset and no gap filling \
-                     (--no-fill); use flac or another codec"
+                    "copy needs speed 1, one segment without drift, a non-negative offset and no \
+                     gap filling (--no-fill); use flac or another codec"
                 )
             }
             Some(c) => (c, "chosen".to_string()),
@@ -774,6 +793,7 @@ fn donor_plan(
             None if !copyable => (Codec::Flac, format!("{} cannot be copied into Matroska", ds.codec)),
             None if !a.speed.is_one() => (Codec::Flac, "speed change needs re-encoding (lossless)".into()),
             None if segments.len() > 1 => (Codec::Flac, "splicing needs re-encoding (lossless)".into()),
+            None if drifts => (Codec::Flac, "following the drift needs re-encoding (lossless)".into()),
             None if fill => (Codec::Flac, "filling gaps with the original audio needs re-encoding (lossless)".into()),
             None => (Codec::Flac, "negative offset trims the start; re-encoded for a sample-exact cut".into()),
         };
@@ -881,7 +901,7 @@ mod tests {
                     donor: "d.mkv".into(),
                     target_ref_track: 0,
                     speed: Speed::ONE,
-                    segments: vec![PlanSegment { start: 0.0, offset: 0.0 }],
+                    segments: vec![PlanSegment { start: 0.0, offset: 0.0, drift: 0.0 }],
                     nudge: 0.0,
                     segment_nudges: vec![0.0],
                     gaps: vec![],

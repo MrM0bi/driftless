@@ -2,10 +2,13 @@
 
 use crate::app::{App, DefaultPick, LogKind, MUXERS, Phase, Step};
 use crate::theme::{self, icon};
+use driftless_core::analyze::SegmentOptions;
+use driftless_core::fit::DriftMode;
 use driftless_core::lang;
 use driftless_core::plan::{Kind, Source};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
+use driftless_core::verify::Verdict;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, vec2};
 use std::path::PathBuf;
 
@@ -167,7 +170,12 @@ fn card_header(ui: &mut egui::Ui, role: &str, color: Color32, name: &str, enable
         let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, color);
         ui.label(RichText::new(role.to_uppercase()).size(11.0).strong().color(color).extra_letter_spacing(0.7));
-        ui.label(RichText::new(name).strong());
+        // Truncated (full name on hover), leaving room for the remove button: a long file name
+        // must not widen the panel.
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 34.0).max(40.0));
+            ui.add(egui::Label::new(RichText::new(name).strong()).truncate()).on_hover_text(name);
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 remove = theme::icon_button(ui, vec2(24.0, 24.0), None, "Remove", icon::cross).clicked();
@@ -440,10 +448,100 @@ pub fn progress(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
+/// Sensitivity slider and drift choice for segment settings `seg`; true when changed.
+fn seg_controls(ui: &mut egui::Ui, id: impl std::hash::Hash + Copy, seg: &mut SegmentOptions) -> bool {
+    let mut changed = false;
+    // Two rows, labels in one column, so nothing wraps on a narrow panel.
+    egui::Grid::new(("seg-grid", id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label(RichText::new("Sensitivity").color(theme::MUTED)).on_hover_text(
+            "How eagerly the offset is split into segments: far left one offset for the whole film, \
+             far right every change the measurements show.",
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("one offset").size(12.0).color(theme::FAINT));
+            ui.spacing_mut().slider_width = 130.0;
+            // The rail in the line colour (the theme's widget fill matches the card).
+            ui.visuals_mut().widgets.inactive.bg_fill = theme::LINE;
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut seg.sensitivity, 0.0..=1.0)
+                        .show_value(false)
+                        .step_by(0.05)
+                        .trailing_fill(true),
+                )
+                .on_hover_text(format!("{:.2} (default 0.50)", seg.sensitivity))
+                .changed();
+            ui.label(RichText::new("every change").size(12.0).color(theme::FAINT));
+        });
+        ui.end_row();
+        ui.label(RichText::new("Drift").color(theme::MUTED)).on_hover_text(
+            "An offset that changes slowly inside a segment (a dub made at a slightly different rate). \
+             Auto follows it where it clearly fits the measurements.",
+        );
+        let label = |d: DriftMode| match d {
+            DriftMode::Auto => "auto",
+            DriftMode::Off => "off",
+            DriftMode::On => "always",
+        };
+        egui::ComboBox::from_id_salt(("drift", id)).width(80.0).selected_text(label(seg.drift)).show_ui(ui, |ui| {
+            for d in [DriftMode::Auto, DriftMode::Off, DriftMode::On] {
+                changed |= ui.selectable_value(&mut seg.drift, d, label(d)).changed();
+            }
+        });
+        ui.end_row();
+    });
+    changed
+}
+
+/// The analysis defaults (every donor without its own settings) and the advanced numbers.
+fn analysis_settings(ui: &mut egui::Ui, app: &mut App) {
+    let busy = app.busy();
+    egui::CollapsingHeader::new(RichText::new("Analysis settings").color(theme::MUTED))
+        .id_salt("analysis-settings")
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                let mut a = app.settings.analysis;
+                ui.label(RichText::new("Defaults for every donor").size(12.0).color(theme::FAINT));
+                seg_controls(ui, "seg-default", &mut a.seg);
+                egui::Grid::new("analysis-advanced").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Measurements per segment").on_hover_text("Fewest agreeing measurements a segment needs.");
+                    ui.add(egui::DragValue::new(&mut a.seg.min_probes).range(1..=50).suffix(" or more"));
+                    ui.end_row();
+                    ui.label("Shortest segment");
+                    ui.add(egui::DragValue::new(&mut a.seg.min_length).range(0.0..=1800.0).speed(1.0).suffix(" s"));
+                    ui.end_row();
+                    ui.label("Measurement confidence").on_hover_text(
+                        "Correlation a measurement needs to count (0.25 by default). Needs a new analysis.",
+                    );
+                    ui.add(egui::DragValue::new(&mut a.min_confidence).range(0.05..=0.9).speed(0.01).fixed_decimals(2));
+                    ui.end_row();
+                    ui.label("Measure every").on_hover_text("Needs a new analysis.");
+                    ui.add(egui::DragValue::new(&mut a.probe_step).range(2.0..=60.0).speed(0.5).suffix(" s"));
+                    ui.end_row();
+                    ui.label("Measurement window").on_hover_text("Needs a new analysis.");
+                    ui.add(egui::DragValue::new(&mut a.probe_window).range(4.0..=60.0).speed(0.5).suffix(" s"));
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Reset to defaults").clicked() {
+                        a = driftless_core::session::AnalysisSettings::default();
+                    }
+                    ui.label(
+                        RichText::new("Confidence, interval and window need a new analysis; the rest applies at once.")
+                            .size(12.0)
+                            .color(theme::FAINT),
+                    );
+                });
+                app.set_analysis_settings(a);
+            });
+        });
+}
+
 fn analysis(ui: &mut egui::Ui, app: &mut App) {
     heading(ui, "Analysis");
     let busy = app.busy();
     let mut replan = false;
+    analysis_settings(ui, app);
 
     let missing: Vec<usize> = app.active_donors().into_iter().filter(|&i| app.donors[i].analysis.is_none()).collect();
     if !missing.is_empty() {
@@ -468,12 +566,19 @@ fn analysis(ui: &mut egui::Ui, app: &mut App) {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, theme::donor(i));
-                ui.label(RichText::new(format!("D{} {name}", i + 1)).color(theme::donor(i)));
+                ui.add(egui::Label::new(RichText::new(format!("D{} {name}", i + 1)).color(theme::donor(i))).truncate())
+                    .on_hover_text(&name);
             });
             let segs = a.segments.len();
-            let what = if segs > 1 { format!("{segs} segments") } else { format!("one offset, {:+.3} s", a.offset) };
+            let drifting = a.segments.iter().filter(|s| s.drift != 0.0).count();
+            let what = match (segs, drifting) {
+                (1, 0) => format!("one offset, {:+.3} s", a.segments[0].offset),
+                (1, _) => format!("one drifting offset, {:+.3} s", a.segments[0].offset),
+                (n, 0) => format!("{n} segments"),
+                (n, k) => format!("{n} segments, {k} drifting"),
+            };
             ui.label(RichText::new(format!("Speed {}, {what}", a.speed.describe())).size(15.0));
-            let st = if segs > 1 && !d.linear { &a.stats } else { &a.linear_stats };
+            let st = &a.stats;
             ui.label(
                 RichText::new(format!(
                     "median {:.1} ms · p95 {:.1} ms · {:.0} % in tolerance",
@@ -502,15 +607,36 @@ fn analysis(ui: &mut egui::Ui, app: &mut App) {
                         .add(egui::DragValue::new(&mut d.nudge_ms).speed(1.0).range(-5000.0..=5000.0).suffix(" ms"))
                         .on_hover_text("Shift this donor's tracks; positive = later. Try it in the player; verification expects it.")
                         .changed();
-                    if segs > 1 {
-                        replan |= ui
-                            .checkbox(&mut d.linear, "One offset only")
-                            .on_hover_text("Ignore the edit steps (for diagnosis; the segmented plan is normally better).")
-                            .changed();
+                });
+            });
+            let own = d.seg.is_some();
+            let mut seg = d.seg.unwrap_or(app.s.settings.analysis.seg);
+            let mut set = None;
+            ui.add_enabled_ui(!busy, |ui| {
+                if seg_controls(ui, ("seg", i), &mut seg) {
+                    set = Some(Some(seg));
+                }
+                ui.horizontal(|ui| {
+                    let note = if app.s.resegmenting() {
+                        "updating the segments …"
+                    } else if own {
+                        "own settings for this donor"
+                    } else {
+                        "the defaults (Analysis settings)"
+                    };
+                    ui.label(RichText::new(note).size(12.0).color(theme::FAINT));
+                    if own && ui.small_button("Use the defaults").clicked() {
+                        set = Some(None);
                     }
                 });
             });
-            if segs > 1 && !d.linear {
+            if let Some(v) = set {
+                app.set_donor_seg(i, v);
+                return;
+            }
+            let d = &mut app.donors[i];
+            let a = d.analysis.as_ref().unwrap();
+            if segs > 1 {
                 egui::CollapsingHeader::new(RichText::new("Nudge single segments").color(theme::MUTED))
                     .id_salt(("segs", i))
                     .show(ui, |ui| {
@@ -525,11 +651,17 @@ fn analysis(ui: &mut egui::Ui, app: &mut App) {
                                         .monospace()
                                         .size(12.0),
                                 );
-                                ui.label(
-                                    RichText::new(format!("{:+.3} s", sg.offset))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(theme::MUTED),
+                                let off = if sg.drift == 0.0 {
+                                    format!("{:+.3} s", sg.offset)
+                                } else {
+                                    format!("{:+.3} to {:+.3} s", sg.offset, sg.at(sg.end))
+                                };
+                                ui.label(RichText::new(off).monospace().size(12.0).color(theme::MUTED)).on_hover_text(
+                                    if sg.drift == 0.0 {
+                                        format!("{} measurements", sg.probes)
+                                    } else {
+                                        format!("{} measurements; drifts {:+.0} ppm", sg.probes, sg.drift * 1e6)
+                                    },
                                 );
                                 ui.add_enabled_ui(!busy, |ui| {
                                     replan |= ui
@@ -1183,10 +1315,10 @@ fn before_after(ui: &mut egui::Ui, app: &App, plan: &driftless_core::Plan) {
 }
 
 fn result_card(ui: &mut egui::Ui, app: &mut App, r: &driftless_core::pipeline::MuxResult) {
-    let (bg, line, badge, word) = if r.pass {
-        (theme::GOOD_BG, theme::GOOD_LINE, theme::GOOD, "PASS")
-    } else {
-        (theme::BAD_BG, theme::BAD, theme::BAD, "FAIL")
+    let (bg, line, badge, word) = match r.verdict {
+        Verdict::Pass => (theme::GOOD_BG, theme::GOOD_LINE, theme::GOOD, "PASS"),
+        Verdict::Unverified => (theme::WARN_BG, theme::WARN, theme::WARN, "UNVERIFIED"),
+        Verdict::Fail => (theme::BAD_BG, theme::BAD, theme::BAD, "FAIL"),
     };
     egui::Frame::new()
         .fill(bg)
@@ -1195,25 +1327,32 @@ fn result_card(ui: &mut egui::Ui, app: &mut App, r: &driftless_core::pipeline::M
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // Wrapped: a long file name (and the unverified note) must not widen the panel.
+            ui.horizontal_wrapped(|ui| {
                 egui::Frame::new().fill(badge).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 2)).show(
                     ui,
                     |ui| {
                         ui.label(RichText::new(word).strong().color(theme::ON_ACCENT));
                     },
                 );
-                let what = match (&r.file, r.pass) {
-                    (Some(f), true) => format!(
-                        "{} written",
-                        f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                    ),
-                    (Some(f), false) => format!("kept as {}", f.display()),
+                let name =
+                    |f: &std::path::Path| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let what = match (&r.file, r.verdict) {
+                    (Some(f), Verdict::Pass) => format!("{} written", name(f)),
+                    (Some(f), Verdict::Unverified) => {
+                        format!("{} written; the sync could not be measured, check it by ear", name(f))
+                    }
+                    (Some(f), Verdict::Fail) => format!("kept as {}", f.display()),
                     (None, _) => "nothing written".to_string(),
                 };
-                ui.label(what);
+                ui.add(egui::Label::new(what).wrap());
             });
             for t in &r.verification.tracks {
-                let c = if t.pass { Color32::from_rgb(181, 216, 192) } else { theme::BAD };
+                let c = match (t.pass, t.measured) {
+                    (true, _) => Color32::from_rgb(181, 216, 192),
+                    (false, false) => theme::WARN_TEXT,
+                    (false, true) => theme::BAD,
+                };
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("{}: {}", t.label, t.detail)).monospace().size(12.0).color(c),

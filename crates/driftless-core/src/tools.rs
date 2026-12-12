@@ -35,6 +35,44 @@ impl Tools {
     pub fn ffprobe(&self) -> Command {
         command(&self.ffprobe)
     }
+
+    /// Whether this ffmpeg leaves the encoder priming in when decoding lossy audio from Matroska,
+    /// although the file signals it (first block before 0, `initial_padding`). ffmpeg 8 does
+    /// (AAC: the sound comes 1024 samples late), ffmpeg 9 drops it as players should. Measured once
+    /// per process: a click at sample 4800, encoded to AAC in Matroska and decoded again.
+    pub fn keeps_matroska_priming(&self) -> bool {
+        static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *KEEPS.get_or_init(|| self.measure_priming().unwrap_or(false))
+    }
+
+    fn measure_priming(&self) -> Option<bool> {
+        let mut enc = self
+            .ffmpeg()
+            .args(["-f", "lavfi", "-i", "aevalsrc=if(eq(n\\,4800)\\,0.9\\,0):s=48000:d=0.5"])
+            .args(["-c:a", "aac", "-f", "matroska", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut dec = self
+            .ffmpeg()
+            .args(["-i", "pipe:0", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-f", "f32le", "pipe:1"])
+            .stdin(Stdio::from(enc.stdout.take()?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut dec.stdout.take()?, &mut out).ok()?;
+        let _ = (enc.wait(), dec.wait());
+        let peak = out
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))?;
+        (peak.1 > 0.1).then_some(peak.0 > 4800 + 512)
+    }
 }
 
 /// A command that opens no console window on Windows (the GUI has none, and each ffmpeg run would

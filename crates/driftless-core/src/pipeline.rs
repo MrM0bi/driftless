@@ -3,7 +3,7 @@
 
 use crate::plan::Plan;
 use crate::probe::MediaInfo;
-use crate::verify::{self, Verification};
+use crate::verify::{self, Verdict, Verification};
 use crate::{Progress, Tools, mux};
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -35,11 +35,14 @@ impl Default for MuxOptions {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MuxResult {
+    pub verdict: Verdict,
+    /// `verdict == Pass`.
     pub pass: bool,
     /// Muxer warnings and the fixes driftless applied.
     pub mux: mux::MuxReport,
     pub verification: Verification,
-    /// Where the file ended up: the output on pass, `*.FAILED.mkv` with `keep_failed`, else none.
+    /// Where the file ended up: the output on pass or unverified, `*.FAILED.mkv` with `keep_failed`,
+    /// else none.
     pub file: Option<PathBuf>,
 }
 
@@ -75,9 +78,9 @@ pub fn mux_and_verify(
         let exp = verify::Expected::from_plan(plan);
         let mut v = verify::verify(tools, &partial, target, &exp, o.threshold_ms, o.cache_dir.as_deref(), progress)?;
         if o.integrity {
-            let c = verify::integrity(tools, plan, target, &partial, progress)?;
-            v.pass &= c.pass;
-            v.checks.push(c);
+            v.checks.push(verify::integrity(tools, plan, target, &partial, progress)?);
+            v.verdict = Verdict::of(&v.checks, &v.tracks);
+            v.pass = v.verdict == Verdict::Pass;
         }
         Ok(v)
     })();
@@ -88,7 +91,7 @@ pub fn mux_and_verify(
             return Err(e);
         }
     };
-    let file = if v.pass {
+    let file = if v.verdict.keeps() {
         std::fs::rename(&partial, &plan.output)?;
         Some(plan.output.clone())
     } else if o.keep_failed {
@@ -99,7 +102,7 @@ pub fn mux_and_verify(
         remove(&partial);
         None
     };
-    Ok(MuxResult { pass: v.pass, mux: report, verification: v, file })
+    Ok(MuxResult { verdict: v.verdict, pass: v.pass, mux: report, verification: v, file })
 }
 
 fn remove(p: &Path) {

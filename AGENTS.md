@@ -42,8 +42,9 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
 
 ## Pitfalls (hard-won)
 
-- **Decode with `aresample=async=1:first_pts=0`**, always (analysis, rendering, verification).
-  Without it a delayed track decodes from its first packet and the delay silently disappears.
+- **Decode with `decode::lead_filter`** (`aresample=async=1:first_pts=0`, plus the priming trim),
+  always (analysis, rendering, verification). Without it a delayed track decodes from its first
+  packet and the delay silently disappears.
 - **Frame rates lie.** A donor flagged 24 fps can run at the 23.976 target's speed (The Wild Robot
   DE). Candidates come from the fps pair, the decision from the measurement.
 - **Exact speed beats a fitted slope.** Edit steps tilt a free fit to a bogus speed (1.000991 instead
@@ -51,9 +52,10 @@ per donor: probe (ffprobe) ─► decode envelopes (ffmpeg pipe, 8 kHz mono, cac
 - **Language codes:** Matroska stores ISO 639-2/B (`ger`, not `deu`). Compare via `lang::normalize`.
 - **`atempo`/`adelay` into an encoder** gave `Non-monotonic DTS`; rendering runs through the Rust
   router (sample-exact placement) and exact-rate `aresample/asetrate` stretching.
-- **Encoder priming is not removed on playback from Matroska** (AAC 1024, AC3/E-AC3 256, Opus 312
-  samples): the router starts that many frames early (`mux::encoder_delay`). Re-measure when adding
-  a codec.
+- **Encoder priming depends on the ffmpeg version**: ffmpeg 9 drops the priming Matroska signals
+  (AAC 1024, AC3/E-AC3 256, Opus 312 samples), ffmpeg 8 keeps it. Files leave it to the player; every
+  decode starts with `decode::lead_filter`, which trims it where ffmpeg keeps it. Re-measure with
+  both versions when adding a codec.
 - **Donor audio longer than the target**: the router stops at the target's end and kills the
   decoder; its broken-pipe exit is expected.
 - **ffmpeg shifts every input to start at 0** unless `-copyts`; the final mux needs it (sidecars carry

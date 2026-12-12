@@ -10,7 +10,7 @@
 
 use crate::decode::{self, ENV_RATE, Envelope};
 use crate::features::{decimate, detrend, warp};
-use crate::fit::{self, Pt};
+use crate::fit::{self, DriftMode, Obs, Pt};
 use crate::plan::{Speed, known_speeds};
 use crate::probe::{AudioStream, MediaInfo};
 use crate::xcorr::{self, Searcher};
@@ -56,6 +56,40 @@ pub struct AnalyzeOptions {
     pub cache_dir: Option<PathBuf>,
     /// Place uncertain cut scenes by matching the pictures (when both files have video).
     pub video_gaps: bool,
+    /// How the probes are split into segments.
+    pub seg: SegmentOptions,
+}
+
+/// How eagerly the probes are split into segments (`--sensitivity`, `--drift` and the advanced
+/// settings). Changing these needs no new probes: [`resegment`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SegmentOptions {
+    /// 0 = one offset for the whole film ... 1 = follow every change the probes show.
+    pub sensitivity: f64,
+    /// Drift (a slowly changing offset) inside a segment.
+    pub drift: DriftMode,
+    /// Fewest supported probes a segment needs.
+    pub min_probes: usize,
+    /// Shortest segment (seconds).
+    pub min_length: f64,
+}
+
+impl Default for SegmentOptions {
+    fn default() -> Self {
+        SegmentOptions { sensitivity: 0.5, drift: DriftMode::Auto, min_probes: 3, min_length: 30.0 }
+    }
+}
+
+impl SegmentOptions {
+    /// Penalty per segment in units of squared noise, for `n` probes: 10 ln n at sensitivity 0.5,
+    /// a hundredfold range across the slider; infinite at 0 (one segment).
+    pub fn penalty(&self, n: usize) -> f64 {
+        if self.sensitivity <= 0.0 {
+            return f64::INFINITY;
+        }
+        10.0 * 10f64.powf((0.5 - self.sensitivity.min(1.0)) * 2.0) * (n.max(2) as f64).ln()
+    }
 }
 
 impl Default for AnalyzeOptions {
@@ -76,6 +110,7 @@ impl Default for AnalyzeOptions {
             tolerance: 0.03,
             cache_dir: decode::default_cache_dir(),
             video_gaps: true,
+            seg: SegmentOptions::default(),
         }
     }
 }
@@ -118,6 +153,33 @@ pub struct Probe {
     pub ratio: f64,
     pub confident: bool,
     pub inlier: bool,
+    /// Envelope that placed the probe.
+    pub feature: Feature,
+}
+
+/// Which envelope a fine probe was measured on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Feature {
+    /// The whole mix (sharp, 2 ms).
+    #[default]
+    Mix,
+    /// Left minus right (dialogue cancelled, 20 ms): for windows the mix cannot place.
+    Side,
+}
+
+/// Detrended envelope pairs `(target, donor)` for the fine probes, the mix first; the side pair
+/// only when both tracks have one. The donor's are warped by `speed`.
+pub(crate) fn probe_features(
+    t: &decode::Envelope,
+    d: &decode::Envelope,
+    speed: f64,
+) -> Vec<(Feature, Vec<f32>, Vec<f32>)> {
+    let mut f = vec![(Feature::Mix, detrend(&t.data, 250), warp(&detrend(&d.data, 250), speed))];
+    if let (Some(ts), Some(ds)) = (&t.side, &d.side) {
+        f.push((Feature::Side, detrend(ts, 250), warp(&detrend(ds, 250), speed)));
+    }
+    f
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -133,19 +195,41 @@ pub struct ResidualStats {
     pub within_tolerance: f64,
 }
 
-/// A run of probes with a common offset, on the target timeline.
+/// A run of probes sharing one offset line, on the target timeline.
 #[derive(Clone, Debug, Serialize)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
-    /// Offset (seconds) relative to the stretched donor: `target = donor / speed + offset`.
+    /// Offset (seconds) at `start`, relative to the stretched donor: `target = donor / speed +
+    /// offset`.
     pub offset: f64,
+    /// Change of the offset per second of target time (0: constant); `at` gives the offset at a
+    /// time inside the segment.
+    pub drift: f64,
     pub probes: usize,
     /// Target times of the first and last probe measured at this offset.
     pub first_probe: f64,
     pub last_probe: f64,
     /// Where the audio says the step is (before moving it to a quiet spot or a picture cut).
     pub located: f64,
+}
+
+impl Segment {
+    /// Offset at target time `t`.
+    pub fn at(&self, t: f64) -> f64 {
+        self.offset + self.drift * (t - self.start)
+    }
+
+    /// Move the start, keeping the offset line.
+    pub fn set_start(&mut self, t: f64) {
+        self.offset = self.at(t);
+        self.start = t;
+    }
+
+    /// Target time where stretched-donor time `u` plays (`t - at(t) = u`).
+    pub fn target_of(&self, u: f64) -> f64 {
+        (u + self.offset - self.drift * self.start) / (1.0 - self.drift)
+    }
 }
 
 /// Where the gap comes from.
@@ -205,6 +289,11 @@ pub struct Analysis {
     /// used to match the original audio filled into gaps.
     pub fill_gain_db: f64,
     pub warnings: Vec<String>,
+    /// The settings the segments were made with.
+    pub seg: SegmentOptions,
+    /// Warnings of the measurement (kept when only the segments are made again).
+    #[serde(skip)]
+    pub measure_warnings: Vec<String>,
 }
 
 /// Pick the target reference track: explicit, else default-flagged, else first.
@@ -302,9 +391,9 @@ pub fn analyze(
     let cache = opts.cache_dir.as_deref();
 
     progress.stage("decoding target audio");
-    let env_t = decode::envelope(tools, &target.path, t_track, target.duration, cache, progress)?;
+    let env_t = decode::envelope(tools, &target.path, &target.audio[t_track], target.duration, cache, progress)?;
     progress.stage("decoding donor audio");
-    let env_d = decode::envelope(tools, &donor.path, d_track, donor.duration, cache, progress)?;
+    let env_d = decode::envelope(tools, &donor.path, &donor.audio[d_track], donor.duration, cache, progress)?;
 
     let mut warnings = Vec::new();
     let candidates_in: Vec<(Rational, String, bool)> = match opts.force_speed {
@@ -335,9 +424,8 @@ pub fn analyze(
 
     progress.stage("measuring fine offsets");
     let s = best.speed.to_f64();
-    let ft = detrend(&env_t.data, 250);
-    let fd = warp(&detrend(&env_d.data, 250), s);
-    let mut probes = fine_probes(&ft, &fd, s, best.offset, opts, progress);
+    let features = probe_features(&env_t, &env_d, s);
+    let mut probes = fine_probes(&features, s, best.offset, opts, progress);
 
     // Robust line on the residuals (target time vs deviation from the coarse line).
     let pts: Vec<Pt> =
@@ -366,18 +454,91 @@ pub fn analyze(
     for p in probes.iter_mut() {
         p.residual = p.target_time - (p.donor_time / speed.factor + offset);
     }
+    let fd = if use_slope { warp(&detrend(&env_d.data, 250), speed.factor) } else { features[0].2.clone() };
+    let env_dub = if dub == d_track {
+        env_d
+    } else {
+        progress.stage("decoding dub track");
+        decode::envelope(tools, &donor.path, &donor.audio[dub], donor.duration, cache, progress)?
+    };
+    let mut a = Analysis {
+        target: TrackSel { path: target.path.clone(), track: t_track, description: target.audio[t_track].describe() },
+        donor: TrackSel { path: donor.path.clone(), track: d_track, description: donor.audio[d_track].describe() },
+        dub: TrackSel { path: donor.path.clone(), track: dub, description: donor.audio[dub].describe() },
+        target_fps: target.fps(),
+        donor_fps: donor.fps(),
+        target_duration: target.duration,
+        donor_duration: donor.duration,
+        candidates,
+        speed,
+        offset,
+        probes,
+        stats: ResidualStats::default(),
+        linear_stats: ResidualStats::default(),
+        segments: vec![],
+        gaps: vec![],
+        fill_gain_db: 0.0,
+        warnings: vec![],
+        seg: opts.seg,
+        measure_warnings: warnings,
+    };
+    segment_stage(tools, target, donor, &mut a, &env_t.data, &features[0].1, &fd, &env_dub, opts, progress)?;
+    Ok(a)
+}
+
+/// Make the segments again from an analysis' probes with other segment settings (`opts.seg`):
+/// no new probes; the envelopes come from the cache (decoded again without one).
+pub fn resegment(
+    tools: &Tools,
+    target: &MediaInfo,
+    donor: &MediaInfo,
+    a: &Analysis,
+    opts: &AnalyzeOptions,
+    progress: &dyn Progress,
+) -> Result<Analysis> {
+    let cache = opts.cache_dir.as_deref();
+    let ta = target.audio.get(a.target.track).ok_or_else(|| anyhow::anyhow!("target track out of range"))?;
+    let da = donor.audio.get(a.donor.track).ok_or_else(|| anyhow::anyhow!("donor track out of range"))?;
+    let env_t = decode::envelope(tools, &target.path, ta, target.duration, cache, progress)?;
+    let env_d = decode::envelope(tools, &donor.path, da, donor.duration, cache, progress)?;
+    let env_dub = if a.dub.track == a.donor.track {
+        env_d.clone()
+    } else {
+        let ua = donor.audio.get(a.dub.track).ok_or_else(|| anyhow::anyhow!("dub track out of range"))?;
+        decode::envelope(tools, &donor.path, ua, donor.duration, cache, progress)?
+    };
+    let ft = detrend(&env_t.data, 250);
+    let fd = warp(&detrend(&env_d.data, 250), a.speed.factor);
+    let mut out = a.clone();
+    out.seg = opts.seg;
+    segment_stage(tools, target, donor, &mut out, &env_t.data, &ft, &fd, &env_dub, opts, progress)?;
+    Ok(out)
+}
+
+/// From the probes on: segments, gaps (placed by sound, then by picture), quiet splice points,
+/// lead and tail, levels, statistics and warnings. `t_env` is the target's raw envelope, `ft`/`fd`
+/// the detrended mix features (donor warped by the speed).
+#[allow(clippy::too_many_arguments)]
+fn segment_stage(
+    tools: &Tools,
+    target: &MediaInfo,
+    donor: &MediaInfo,
+    a: &mut Analysis,
+    t_env: &[f32],
+    ft: &[f32],
+    fd: &[f32],
+    env_dub: &Envelope,
+    opts: &AnalyzeOptions,
+    progress: &dyn Progress,
+) -> Result<()> {
     progress.stage("locating edit steps");
-    let fd = if use_slope { warp(&detrend(&env_d.data, 250), speed.factor) } else { fd };
-    let (mut segments, mut gaps) = segments(&probes, offset, span, &ft, &fd);
+    let (speed, offset) = (a.speed, a.offset);
+    let span = target.duration.max(t_env.len() as f64 / ENV_RATE);
+    let mut warnings = a.measure_warnings.clone();
+    let (mut segments, mut gaps) = segments(&a.probes, offset, span, ft, fd, &opts.seg, opts.probe_step);
     if opts.video_gaps && target.video.is_some() && donor.video.is_some() {
         refine_gaps_by_video(tools, target, donor, speed.factor, &mut segments, &mut gaps, progress)?;
     }
-    let env_dub = if dub == d_track {
-        env_d.clone()
-    } else {
-        progress.stage("decoding dub track");
-        decode::envelope(tools, &donor.path, dub, donor.duration, cache, progress)?
-    };
     let dub_warped = warp(&env_dub.data, speed.factor);
     if segments.len() > 1 {
         snap_to_quiet(&mut segments, &dub_warped);
@@ -399,7 +560,7 @@ pub fn analyze(
         }
     }
     if let Some(last) = segments.last() {
-        let end = env_dub.duration() / speed.factor + last.offset;
+        let end = last.target_of(env_dub.duration() / speed.factor);
         if span - end > GAP_MIN {
             gaps.push(Gap {
                 start: end,
@@ -411,7 +572,8 @@ pub fn analyze(
             });
         }
     }
-    let fill_gain_db = level_difference(&env_t.data, &dub_warped, &probes, &segments);
+    let probes = &mut a.probes;
+    let fill_gain_db = level_difference(t_env, &dub_warped, probes, &segments);
     // Each gap is matched to the dub around it (scene loudness changes over a film).
     for g in gaps.iter_mut() {
         let near: Vec<Probe> = probes
@@ -420,7 +582,7 @@ pub fn analyze(
             .cloned()
             .collect();
         if near.iter().filter(|p| p.confident).count() >= 3 {
-            g.gain_db = Some(level_difference(&env_t.data, &dub_warped, &near, &segments));
+            g.gain_db = Some(level_difference(t_env, &dub_warped, &near, &segments));
         }
     }
     for g in gaps.iter().filter(|g| g.uncertainty > 2.0) {
@@ -436,8 +598,8 @@ pub fn analyze(
         p.segment_residual = p.target_time - (p.donor_time / speed.factor + segment_offset(&segments, p.target_time));
         p.inlier = p.confident && p.segment_residual.abs() <= opts.tolerance;
     }
-    let linear_stats = residual_stats(&probes, opts.tolerance, |p| p.residual);
-    let stats = residual_stats(&probes, opts.tolerance, |p| p.segment_residual);
+    a.linear_stats = residual_stats(probes, opts.tolerance, |p| p.residual);
+    a.stats = residual_stats(probes, opts.tolerance, |p| p.segment_residual);
     if segments.len() > 1 {
         warnings.push(format!(
             "offset changes {} time(s) along the film (edit differences); a single offset would \
@@ -446,26 +608,19 @@ pub fn analyze(
             segments.iter().map(|s| (s.offset - offset).abs()).fold(0.0, f64::max) * 1000.0
         ));
     }
-
-    Ok(Analysis {
-        target: TrackSel { path: target.path.clone(), track: t_track, description: target.audio[t_track].describe() },
-        donor: TrackSel { path: donor.path.clone(), track: d_track, description: donor.audio[d_track].describe() },
-        dub: TrackSel { path: donor.path.clone(), track: dub, description: donor.audio[dub].describe() },
-        target_fps: target.fps(),
-        donor_fps: donor.fps(),
-        target_duration: target.duration,
-        donor_duration: donor.duration,
-        candidates,
-        speed,
-        offset,
-        probes,
-        stats,
-        linear_stats,
-        segments,
-        gaps,
-        fill_gain_db,
-        warnings,
-    })
+    if let Some(s) = segments.iter().filter(|s| s.drift != 0.0).max_by(|x, y| x.drift.abs().total_cmp(&y.drift.abs())) {
+        warnings.push(format!(
+            "the dub drifts against the picture in {} segment(s) (up to {:.0} ms per 10 minutes); \
+             it is followed smoothly",
+            segments.iter().filter(|s| s.drift != 0.0).count(),
+            s.drift.abs() * 600.0 * 1000.0
+        ));
+    }
+    a.segments = segments;
+    a.gaps = gaps;
+    a.fill_gain_db = fill_gain_db;
+    a.warnings = warnings;
+    Ok(())
 }
 
 /// Place uncertain cut scenes frame-accurately by the picture; keep the audio placement when the
@@ -481,7 +636,7 @@ fn refine_gaps_by_video(
 ) -> Result<()> {
     for g in gaps.iter_mut().filter(|g| g.kind == GapKind::Cut && g.uncertainty > 0.05) {
         let Some(j) = segments.windows(2).position(|w| w[0].end == g.start && w[1].start == g.end) else { continue };
-        let (off1, off2) = (segments[j].offset, segments[j + 1].offset);
+        let (off1, off2) = (segments[j].at(g.start), segments[j + 1].offset);
         progress.stage(&format!("placing the cut scene near {} by the picture", crate::report::hms(g.start)));
         let Some(p) = crate::video::place_cut(tools, target, donor, speed, off1, off2, g.start, g.end, progress)?
         else {
@@ -510,7 +665,7 @@ fn refine_gaps_by_video(
         g.uncertainty = 1.0 / target.fps().map(|f| f.to_f64()).unwrap_or(24.0);
         g.by_video = true;
         segments[j].end = g.start;
-        segments[j + 1].start = g.end;
+        segments[j + 1].set_start(g.end);
         segments[j + 1].located = g.end;
     }
     Ok(())
@@ -562,20 +717,23 @@ fn coarse_search(
         .collect()
 }
 
+/// Fine probes every `probe_step` of the donor, searched around the coarse line `b0`. Each window
+/// is measured on the first feature (the mix); one it cannot place near the line is tried on the
+/// next (the side, stricter thresholds), then in the wide search on the mix.
 pub(crate) fn fine_probes(
-    ft: &[f32],
-    fd: &[f32],
+    features: &[(Feature, Vec<f32>, Vec<f32>)],
     speed: f64,
     b0: f64,
     o: &AnalyzeOptions,
     progress: &dyn Progress,
 ) -> Vec<Probe> {
+    let Some((_, _, fd0)) = features.first() else { return vec![] };
     let win = (o.probe_window * ENV_RATE) as usize;
     let step = (o.probe_step * ENV_RATE) as usize;
     let margin = (o.search_margin * ENV_RATE) as isize;
     let wide = (o.wide_margin * ENV_RATE) as isize;
     let shift = (b0 * ENV_RATE).round() as isize;
-    let starts: Vec<usize> = (0..fd.len().saturating_sub(win)).step_by(step.max(1)).collect();
+    let starts: Vec<usize> = (0..fd0.len().saturating_sub(win)).step_by(step.max(1)).collect();
     let done = std::sync::atomic::AtomicUsize::new(0);
     starts
         .par_iter()
@@ -585,9 +743,9 @@ pub(crate) fn fine_probes(
                 progress.fraction(n as f64 / starts.len() as f64);
             }
             let expected = u as isize + shift;
-            let template = &fd[u..u + win];
             // Search within ±margin of the expected position; `None` if out of range.
-            let search = |margin: isize| -> Option<(f64, xcorr::Match, bool)> {
+            let search = |ft: &[f32], fd: &[f32], margin: isize| -> Option<(f64, xcorr::Match, bool)> {
+                let template = fd.get(u..u + win)?;
                 let lo = (expected - margin).max(0) as usize;
                 let hi = ((expected + win as isize + margin).max(0) as usize).min(ft.len());
                 if hi <= lo || hi - lo < win + 20 {
@@ -597,23 +755,41 @@ pub(crate) fn fine_probes(
                 let edge = m.lag < 1.0 || m.lag > (hi - lo - win) as f64 - 1.0;
                 Some((lo as f64 + m.lag, m, edge))
             };
-            let near = search(margin);
-            let good = |(_, m, edge): &(f64, xcorr::Match, bool)| !edge && m.r >= o.min_r && m.ratio() >= o.min_ratio;
-            let (t_start, m, confident) = match near {
-                Some(n) if good(&n) => (n.0, n.1, true),
-                _ => {
-                    // Not placeable near the line: maybe a scene was cut or added. A wide search
-                    // must clear stricter thresholds, since it has far more chances to find noise.
-                    let wide = (wide > margin).then(|| search(wide)).flatten();
-                    match wide {
-                        Some(w) if !w.2 && w.1.r >= WIDE_MIN_R && w.1.ratio() >= WIDE_MIN_RATIO => (w.0, w.1, true),
-                        _ => {
-                            let n = near.or(wide)?;
-                            (n.0, n.1, false)
-                        }
-                    }
-                }
+            let good = |(_, m, edge): &(f64, xcorr::Match, bool), f: Feature| {
+                let (r, ratio) = match f {
+                    Feature::Mix => (o.min_r, o.min_ratio),
+                    Feature::Side => (SIDE_MIN_R, SIDE_MIN_RATIO),
+                };
+                !edge && m.r >= r && m.ratio() >= ratio
             };
+            let wide_good =
+                |(_, m, edge): &(f64, xcorr::Match, bool)| !edge && m.r >= WIDE_MIN_R && m.ratio() >= WIDE_MIN_RATIO;
+            // Near the line on every feature first; a window not placeable there may lie in a scene
+            // cut or added, so the wide search follows, with stricter thresholds since it has far
+            // more chances to find noise.
+            let mut fallback = None;
+            let mut found = None;
+            for (feature, ft, fd) in features {
+                let near = search(ft, fd, margin);
+                if let Some(n) = near.filter(|n| good(n, *feature)) {
+                    found = Some((n, *feature));
+                    break;
+                }
+                fallback = fallback.or(near.map(|n| (n, *feature)));
+            }
+            // The wide search stays on the mix: the side's weaker matches find noise there.
+            if found.is_none() && wide > margin {
+                for (feature, ft, fd) in &features[..1] {
+                    let w = search(ft, fd, wide);
+                    if let Some(w) = w.filter(wide_good) {
+                        found = Some((w, *feature));
+                        break;
+                    }
+                    fallback = fallback.or(w.map(|w| (w, *feature)));
+                }
+            }
+            let confident = found.is_some();
+            let ((t_start, m, _), feature) = found.or(fallback)?;
             let target_time = (t_start + win as f64 / 2.0) / ENV_RATE;
             let donor_time = (u as f64 + win as f64 / 2.0) / ENV_RATE * speed;
             let probe = Probe {
@@ -626,6 +802,7 @@ pub(crate) fn fine_probes(
                 ratio: m.ratio(),
                 confident,
                 inlier: false,
+                feature,
             };
             progress.event(crate::Event::Probe(probe.clone()));
             Some(probe)
@@ -650,9 +827,9 @@ pub fn residual_stats(probes: &[Probe], tol: f64, res: impl Fn(&Probe) -> f64) -
     }
 }
 
-/// Offset of the segment containing target time `t`.
+/// Offset at target time `t` (the segment containing it, its drift included).
 pub fn segment_offset(segs: &[Segment], t: f64) -> f64 {
-    segs.iter().rev().find(|s| s.start <= t).or(segs.first()).map(|s| s.offset).unwrap_or(0.0)
+    segs.iter().rev().find(|s| s.start <= t).or(segs.first()).map(|s| s.at(t)).unwrap_or(0.0)
 }
 
 /// Forward jumps longer than this become gaps filled from the original audio; shorter ones are
@@ -662,39 +839,148 @@ pub const GAP_MIN: f64 = 0.5;
 const PROBE_HALF: f64 = 7.5;
 /// Acceptance for wide-search matches.
 const WIDE_MIN_R: f64 = 0.35;
+/// Thresholds for a probe on the side envelope. Its matches are weaker evidence than the mix's
+/// (on Southpaw and The Wild Robot most side matches below r 0.4 were wrong; on LOTR, 90 % above
+/// it agreed with their neighbours).
+const SIDE_MIN_R: f64 = 0.4;
+const SIDE_MIN_RATIO: f64 = 1.3;
 const WIDE_MIN_RATIO: f64 = 1.5;
 
-/// Smallest offset change treated as an edit step, and how closely the probes of a new level must
-/// agree with each other.
-const STEP_MIN: f64 = 0.015;
-const STEP_AGREE: f64 = 0.008;
 /// Window (seconds) used to place a step between its neighbouring probes.
 const BOUNDARY_WINDOW: f64 = 4.0;
 const BOUNDARY_STEP: f64 = 0.25;
+/// A probe counts for the segmentation only when `SUPPORT_NEED` others within `SUPPORT_WINDOW`
+/// seconds agree with it within `SUPPORT_AGREE` (plus the largest drift over their distance): two
+/// stray probes minutes apart must not make a segment (LOTR made 15 such levels).
+const SUPPORT_WINDOW: f64 = 60.0;
+const SUPPORT_AGREE: f64 = 0.015;
+const SUPPORT_NEED: usize = 2;
+/// Differences below this scale (seconds) cost little: a few milliseconds do not matter for sync,
+/// and the probes' own noise (often 0.5 ms) would otherwise turn every wobble into a segment.
+const NOISE_FLOOR: f64 = 0.004;
+/// Largest drift a segment may have (seconds per second) and the shortest segment that may drift.
+const MAX_DRIFT: f64 = 5e-4;
+const MIN_DRIFT_LENGTH: f64 = 300.0;
+/// A drift must move the offset at least this much (seconds) over its segment (Southpaw's first
+/// segment fits -3 ppm, 10 ms over 49 minutes: not worth following).
+const MIN_DRIFT_CHANGE: f64 = 0.015;
+/// Fewest probes a drifting segment needs: The Two Towers' credits made a +350 ppm drift from 4
+/// probes around a +180 ms step.
+const MIN_DRIFT_PROBES: usize = 12;
+/// Smallest step kept between segments (seconds): a smaller one only adds a splice (the old
+/// level rule used 15 ms; Southpaw's smallest real step is 24 ms).
+const MIN_STEP: f64 = 0.012;
+/// Extra cost of a drifting segment, relative to the cost of a segment.
+const DRIFT_PENALTY: f64 = 1.0;
 
-/// Group confident probes into constant-offset runs, then place each boundary where short-window
-/// correlation switches from favouring the previous offset to favouring the next. A jump forward
-/// by more than `GAP_MIN` means the target has content the donor lacks: that stretch becomes a gap
-/// and the next segment starts after it.
-fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) -> (Vec<Segment>, Vec<Gap>) {
-    let mut pts: Vec<(f64, f64)> = probes.iter().filter(|p| p.confident).map(|p| (p.target_time, p.residual)).collect();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let lv = prune_levels(fit::levels(&pts, STEP_MIN, STEP_AGREE, 2), offset, ft, fd);
+/// Weight of a probe in the segmentation: its evidence (correlation), 0.01 ... 1.
+fn probe_weight(p: &Probe) -> f64 {
+    ((p.r - 0.15) / 0.35).clamp(0.1, 1.0).powi(2)
+}
+
+/// Split the confident, supported probes into segments (an offset line each) by penalised optimal
+/// partitioning, prune levels the sound contradicts, then place each boundary where short-window
+/// correlation switches from favouring the previous line to favouring the next. A jump forward by
+/// more than `GAP_MIN` means the target has content the donor lacks: that stretch becomes a gap and
+/// the next segment starts after it.
+fn segments(
+    probes: &[Probe],
+    offset: f64,
+    span: f64,
+    ft: &[f32],
+    fd: &[f32],
+    so: &SegmentOptions,
+    step: f64,
+) -> (Vec<Segment>, Vec<Gap>) {
+    let mut obs: Vec<Obs> = probes
+        .iter()
+        .filter(|p| p.confident)
+        .map(|p| Obs { t: p.target_time, y: p.residual, w: probe_weight(p) })
+        .collect();
+    obs.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let max_drift = if so.drift == DriftMode::Off { 0.0 } else { MAX_DRIFT };
+    let keep = fit::supported(&obs, SUPPORT_WINDOW, SUPPORT_AGREE, SUPPORT_NEED, max_drift);
+    // Too little support (a few probes in all): use every confident probe.
+    let mut obs: Vec<Obs> = if keep.len() >= 3 { keep.iter().map(|&i| obs[i]).collect() } else { obs };
+    // Sensitivity 0 or nothing to split: the robust single offset of the line fit, no drift.
+    if obs.is_empty() || so.sensitivity <= 0.0 {
+        return (
+            vec![Segment {
+                start: 0.0,
+                end: span,
+                offset,
+                drift: 0.0,
+                probes: obs.len(),
+                first_probe: obs.first().map_or(0.0, |o| o.t),
+                last_probe: obs.last().map_or(span, |o| o.t),
+                located: 0.0,
+            }],
+            vec![],
+        );
+    }
+    let scale = fit::noise_scale(&obs, NOISE_FLOOR);
+    let pieces = loop {
+        let penalty = so.penalty(obs.len());
+        let params = fit::PartitionParams {
+            penalty: if penalty.is_finite() { penalty } else { 1e300 },
+            drift_penalty: if penalty.is_finite() { DRIFT_PENALTY * penalty } else { 10.0 * (obs.len() as f64).ln() },
+            drift: so.drift,
+            min_count: so.min_probes.max(1),
+            min_len: so.min_length,
+            step,
+            max_drift: MAX_DRIFT,
+            min_drift_len: MIN_DRIFT_LENGTH,
+            min_drift_change: MIN_DRIFT_CHANGE,
+            min_drift_count: MIN_DRIFT_PROBES,
+            min_step: MIN_STEP,
+        };
+        let pieces = fit::partition(&obs, scale, &params);
+        // A level whose own line explains its stretch worse than a neighbour's does (a few probes
+        // locked onto repetitive music one period off): drop its probes and partition again.
+        match false_level(&pieces, &obs, offset, ft, fd) {
+            Some(k) if pieces.len() > 1 => {
+                let (a, b) = (pieces[k].first, pieces[k].last);
+                obs.drain(a..=b);
+            }
+            _ => break pieces,
+        }
+    };
+    // Every confident probe (also those the support filter left out) narrows where a boundary
+    // can be: after the last that agrees with the line before it, before the first that agrees
+    // with the line after (Two Towers: two unsupported probes held the old offset 260 s longer).
+    let mut all: Vec<(f64, f64)> = probes.iter().filter(|p| p.confident).map(|p| (p.target_time, p.residual)).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<Segment> = Vec::new();
     let mut gaps = Vec::new();
-    for (i, l) in lv.iter().enumerate() {
+    for (i, l) in pieces.iter().enumerate() {
+        let (mut first, last) = (obs[l.first].t, obs[l.last].t);
         // (end of the previous segment, start of this one); they differ by a gap.
         let (prev_end, start) = if i == 0 {
             (0.0, 0.0)
         } else {
-            let prev = &lv[i - 1];
-            let (a, b) = (offset + prev.level, offset + l.level);
+            let prev = &pieces[i - 1];
+            let mut prev_last = obs[prev.last].t;
+            let agrees = |y: f64, line: f64| (y - line).abs() <= SUPPORT_AGREE;
+            let (lo, hi) = (prev_last, first);
+            for &(t, y) in all.iter().filter(|(t, _)| *t > lo && *t < hi) {
+                if agrees(y, prev.at(&obs, t)) {
+                    prev_last = t;
+                }
+            }
+            if let Some(&(t, _)) = all.iter().find(|(t, y)| *t > prev_last && *t < first && agrees(*y, l.at(&obs, *t)))
+            {
+                first = t;
+            }
+            if let Some(s) = out.last_mut() {
+                s.last_probe = prev_last;
+            }
+            let (a, b) = (offset + prev.at(&obs, prev_last), offset + l.at(&obs, first));
             let jump = b - a;
             if jump > GAP_MIN {
                 // Probe times are window centres; the edit can sit up to half a window outside.
                 let half = PROBE_HALF;
-                let t0 = (prev.last - half).max(0.0);
-                let t1 = (l.first + half).min(span);
+                let t0 = (prev_last - half).max(0.0);
+                let t1 = (first + half).min(span);
                 // An uncertain gap covers its whole uncertainty: the dub only plays where its
                 // offset is proven, the original audio (in sync by definition) fills the rest.
                 let (cut, uncertainty) = locate_gap(ft, fd, t0, t1, a, b, jump);
@@ -702,7 +988,9 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
                 gaps.push(Gap { start: g0, end: g1, kind: GapKind::Cut, uncertainty, by_video: false, gain_db: None });
                 (g0, g1)
             } else {
-                let t = locate_step(ft, fd, prev.last, l.first, a, b);
+                // A probe is the centre of a window: the step may lie half a window past the
+                // narrowing probes (never outside the probes of the two segments).
+                let t = locate_step(ft, fd, (prev_last - PROBE_HALF).max(lo), (first + PROBE_HALF).min(hi), a, b);
                 (t, t)
             }
         };
@@ -712,66 +1000,43 @@ fn segments(probes: &[Probe], offset: f64, span: f64, ft: &[f32], fd: &[f32]) ->
         out.push(Segment {
             start,
             end: span,
-            offset: offset + l.level,
-            probes: l.count,
-            first_probe: l.first,
-            last_probe: l.last,
+            offset: offset + l.at(&obs, start),
+            drift: l.slope,
+            probes: l.last + 1 - l.first,
+            first_probe: first,
+            last_probe: last,
             located: start,
         });
     }
     (out, gaps)
 }
 
-/// Drop levels whose own offset explains their stretch worse than a neighbour's offset does
-/// (a few probes locked onto repetitive music one period off), then merge equal neighbours.
-fn prune_levels(mut lv: Vec<fit::Level>, offset: f64, ft: &[f32], fd: &[f32]) -> Vec<fit::Level> {
-    // Mean 4 s correlation over the level's probe span with the donor at offset `o`.
-    let fit_at = |l: &fit::Level, o: f64| -> f64 {
-        let n = ((l.last - l.first) / 2.0).ceil().max(1.0) as usize;
+/// The first piece whose own (mean) offset explains its probe stretch worse, by 0.05 mean
+/// correlation, than a neighbour's offset does.
+fn false_level(pieces: &[fit::Piece], obs: &[Obs], offset: f64, ft: &[f32], fd: &[f32]) -> Option<usize> {
+    // Mean 4 s correlation over [t0, t1] with the donor at offset `o`.
+    let fit_at = |t0: f64, t1: f64, o: f64| -> f64 {
+        let n = ((t1 - t0) / 2.0).ceil().max(1.0) as usize;
         let v: Vec<f64> = (0..=n)
-            .filter_map(|k| local_corr(ft, fd, l.first + (l.last - l.first) * k as f64 / n as f64, o, BOUNDARY_WINDOW))
+            .filter_map(|k| local_corr(ft, fd, t0 + (t1 - t0) * k as f64 / n as f64, o, BOUNDARY_WINDOW))
             .collect();
         if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 }
     };
-    loop {
-        let mut removed = false;
-        for i in 0..lv.len() {
-            let own = fit_at(&lv[i], offset + lv[i].level);
-            let best = [i.checked_sub(1), (i + 1 < lv.len()).then_some(i + 1)]
-                .into_iter()
-                .flatten()
-                .map(|j| (j, fit_at(&lv[i], offset + lv[j].level)))
-                .filter(|(_, v)| v.is_finite())
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((j, other)) = best {
-                if own.is_finite() && other > own + 0.05 {
-                    let l = lv.remove(i);
-                    let j = if j > i { j - 1 } else { j };
-                    lv[j].first = lv[j].first.min(l.first);
-                    lv[j].last = lv[j].last.max(l.last);
-                    lv[j].count += l.count;
-                    removed = true;
-                    break;
-                }
-            }
-        }
-        // Neighbours left with (nearly) the same offset become one level.
-        let mut k = 1;
-        while k < lv.len() {
-            if (lv[k].level - lv[k - 1].level).abs() <= STEP_MIN {
-                let l = lv.remove(k);
-                let p = &mut lv[k - 1];
-                p.level = (p.level * p.count as f64 + l.level * l.count as f64) / (p.count + l.count) as f64;
-                p.last = l.last;
-                p.count += l.count;
-            } else {
-                k += 1;
-            }
-        }
-        if !removed {
-            return lv;
-        }
-    }
+    let mid = |p: &fit::Piece| {
+        let (t0, t1) = (obs[p.first].t, obs[p.last].t);
+        offset + p.at(obs, (t0 + t1) / 2.0)
+    };
+    (0..pieces.len()).find(|&i| {
+        let (t0, t1) = (obs[pieces[i].first].t, obs[pieces[i].last].t);
+        let own = fit_at(t0, t1, mid(&pieces[i]));
+        let other = [i.checked_sub(1), (i + 1 < pieces.len()).then_some(i + 1)]
+            .into_iter()
+            .flatten()
+            .map(|j| fit_at(t0, t1, mid(&pieces[j])))
+            .filter(|v| v.is_finite())
+            .fold(f64::NAN, f64::max);
+        own.is_finite() && other > own + 0.05
+    })
 }
 
 /// Median level difference dub minus target (dB) over the confident probes, from the envelopes
@@ -931,7 +1196,7 @@ fn snap_to_quiet(segs: &mut [Segment], dub: &[f32]) {
         Some(dub[(c - half) as usize..(c + half) as usize].iter().map(|&x| (x as f64).exp()).sum())
     };
     for i in 1..segs.len() {
-        let (a, b) = (segs[i - 1].offset, segs[i].offset);
+        let (a, b) = (segs[i - 1].at(segs[i].start), segs[i].offset);
         if b - a > GAP_MIN {
             continue; // a gap boundary: content edges, filled from the original
         }
@@ -950,7 +1215,7 @@ fn snap_to_quiet(segs: &mut [Segment], dub: &[f32]) {
             t += 0.01;
         }
         if let Some((t, _)) = best {
-            segs[i].start = t;
+            segs[i].set_start(t);
             segs[i - 1].end = t;
         }
     }
@@ -988,5 +1253,25 @@ mod tests {
         let fd: Vec<f32> = ft[..50_000].iter().chain(&extra).chain(&ft[50_000..]).copied().collect();
         let step = locate_step(&ft, &fd, 40.0, 60.0, 0.0, -3.0);
         assert!((step - 50.0).abs() < 0.1, "step at {step}");
+    }
+
+    #[test]
+    fn side_feature_places_windows_the_mix_cannot() {
+        // The mix envelopes are unrelated (different dialogue); the sides share the music, shifted
+        // by 0.5 s (donor time + 0.5 = target time). Every probe must come from the side, on the line.
+        let n = 200_000;
+        let st = noise(n);
+        let sd: Vec<f32> = st[500..].to_vec();
+        let mt = noise(n + 7);
+        let md: Vec<f32> = mt.iter().rev().take(n - 500).copied().collect();
+        let features = vec![(Feature::Mix, mt[..n].to_vec(), md), (Feature::Side, st, sd)];
+        let o = AnalyzeOptions { wide_margin: 0.0, ..AnalyzeOptions::default() };
+        let probes = fine_probes(&features, 1.0, 0.5, &o, &crate::progress::Silent);
+        assert!(!probes.is_empty());
+        assert!(probes.iter().all(|p| p.confident && p.feature == Feature::Side), "{probes:?}");
+        assert!(probes.iter().all(|p| p.residual.abs() < 0.002));
+        // Without the side, nothing is confident.
+        let probes = fine_probes(&features[..1], 1.0, 0.5, &o, &crate::progress::Silent);
+        assert!(probes.iter().all(|p| !p.confident));
     }
 }

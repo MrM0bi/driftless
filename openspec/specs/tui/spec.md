@@ -25,12 +25,14 @@ over the dimmed analysis). Terminals smaller than 100×28 SHALL get a message in
 
 Sources SHALL offer per-file cards with a tick per track and the analysis track mark (`m` pins one),
 adding files by browser, argument, paste or drop, and removing them. Analysis SHALL offer the nudge
-per donor and per segment, the single-offset and gap-filling switches and the spots to check (Enter
+per donor and per segment, per donor the sensitivity (- + in steps of 0.05, 0 back to the defaults)
+and drift (Space cycles), the folded analysis settings (defaults and the advanced numbers, - + and
+0), the gap-filling switch and the spots to check (Enter
 moves the playhead 10 s before the spot and zooms there). Output SHALL offer the file, the tracks in
 output order with default, language (filtered list), title, moving a track up or down among those
 of its kind (Shift-↑/↓, also `K`/`J`) and the expected size of added audio,
 the audio format (cycled with its size; choices the plan refuses skipped), more options (muxer,
-threshold, strict interleaving, removing chapters or attachments), Mux + verify with a confirmation
+threshold, strict interleaving, keeping a failed output, removing chapters or attachments), Mux + verify with a confirmation
 before replacing a file, the result with fixes and checks, and before and after.
 
 #### Scenario: Renaming a track
