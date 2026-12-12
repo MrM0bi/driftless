@@ -12,7 +12,7 @@
 //! Then ffmpeg or mkvmerge copies the kept target streams plus the sidecars into the output. The
 //! video is never decoded or re-encoded; sidecars are removed afterwards in every case.
 
-use crate::plan::{Codec, DonorPlan, Muxer, NewAudio, Plan, Source as Src, Speed};
+use crate::plan::{Codec, DonorPlan, Kind, Muxer, NewAudio, Plan, Source as Src, Speed, TrackId};
 use crate::probe::MediaInfo;
 use crate::progress::Cancelled;
 use crate::{Progress, Tools};
@@ -106,6 +106,7 @@ impl Drop for Sidecars {
 /// One rendered track ready for assembly.
 struct Side {
     path: PathBuf,
+    id: TrackId,
     sub: bool,
     language: Option<String>,
     title: Option<String>,
@@ -143,6 +144,7 @@ pub fn render(
             }
             sides.push(Side {
                 path,
+                id: TrackId::new(Src::Donor(i), Kind::Audio, a.track),
                 sub: false,
                 language: a.language.clone(),
                 title: a.title.clone(),
@@ -159,6 +161,7 @@ pub fn render(
             render_sub(tools, dp, s.track, &s.codec, donor, &path)?;
             sides.push(Side {
                 path,
+                id: TrackId::new(Src::Donor(i), Kind::Subtitle, s.track),
                 sub: true,
                 language: s.language.clone(),
                 title: s.title.clone(),
@@ -489,21 +492,11 @@ pub fn ref_decoder(
         .context("failed to start ffmpeg (reference decode)")
 }
 
-/// Output dispositions: the chosen default audio track, the rest without the default flag.
-fn audio_default_flags(plan: &Plan) -> Vec<(usize, bool)> {
+/// Output dispositions: per output audio track (in output order) the track and whether it gets
+/// the default flag; empty when the target's flags are kept.
+fn audio_default_flags(plan: &Plan) -> Vec<(TrackId, bool)> {
     let Some(d) = plan.default_audio else { return vec![] };
-    let mut v = Vec::new();
-    for (n, &t) in plan.target_audio.iter().enumerate() {
-        v.push((n, d.source == Src::Target && d.order == t));
-    }
-    let mut n = plan.target_audio.len();
-    for (i, dp) in plan.donors.iter().enumerate() {
-        for a in &dp.audio {
-            v.push((n, d.source == Src::Donor(i) && d.order == a.track));
-            n += 1;
-        }
-    }
-    v
+    plan.order(Kind::Audio).into_iter().map(|t| (t, t == d)).collect()
 }
 
 fn assemble_ffmpeg(
@@ -524,17 +517,17 @@ fn assemble_ffmpeg(
         cmd.arg("-i").arg(&s.path);
     }
     cmd.args(["-map", "0:V?"]);
-    for t in &plan.target_audio {
-        cmd.args(["-map".to_string(), format!("0:a:{t}")]);
-    }
-    for (i, _) in sides.iter().enumerate().filter(|(_, s)| !s.sub) {
-        cmd.args(["-map".to_string(), format!("{}:a:0", i + 1)]);
-    }
-    for t in &plan.target_subs {
-        cmd.args(["-map".to_string(), format!("0:s:{t}")]);
-    }
-    for (i, _) in sides.iter().enumerate().filter(|(_, s)| s.sub) {
-        cmd.args(["-map".to_string(), format!("{}:s:0", i + 1)]);
+    // Map order is output order.
+    for t in plan.order(Kind::Audio).into_iter().chain(plan.order(Kind::Subtitle)) {
+        let c = if t.kind == Kind::Audio { 'a' } else { 's' };
+        let map = match t.source {
+            Src::Target => format!("0:{c}:{}", t.order),
+            Src::Donor(_) => {
+                let k = sides.iter().position(|s| s.id == t).context("added track without a sidecar")?;
+                format!("{}:{c}:0", k + 1)
+            }
+        };
+        cmd.args(["-map".to_string(), map]);
     }
     if !plan.tweaks.drop_attachments {
         cmd.args(["-map", "0:t?"]);
@@ -543,10 +536,10 @@ fn assemble_ffmpeg(
     if plan.tweaks.drop_chapters {
         cmd.args(["-map_chapters", "-1"]);
     }
+    let out_index = |t: TrackId| plan.output_index(t).context("track missing from the output order");
     for r in &plan.target_renames {
-        let list = if r.kind == crate::plan::Kind::Audio { &plan.target_audio } else { &plan.target_subs };
-        let Some(n) = list.iter().position(|&o| o == r.order) else { continue };
-        let spec = format!("{}:{n}", if r.kind == crate::plan::Kind::Audio { 'a' } else { 's' });
+        let Some(n) = plan.output_index(TrackId::new(Src::Target, r.kind, r.order)) else { continue };
+        let spec = format!("{}:{n}", if r.kind == Kind::Audio { 'a' } else { 's' });
         if let Some(l) = &r.language {
             cmd.args([format!("-metadata:s:{spec}"), format!("language={l}")]);
         }
@@ -554,25 +547,20 @@ fn assemble_ffmpeg(
             cmd.args([format!("-metadata:s:{spec}"), format!("title={t}")]);
         }
     }
-    for (n, &t) in plan.target_subs.iter().enumerate() {
+    for &t in &plan.target_subs {
         if target.subtitles[t].codec == "mov_text" {
+            let n = out_index(TrackId::new(Src::Target, Kind::Subtitle, t))?;
             cmd.args([format!("-c:s:{n}"), "srt".into()]);
         }
     }
-    for (n, &t) in plan.target_audio.iter().enumerate() {
+    for &t in &plan.target_audio {
         if PCM_NEEDS_FLAC.contains(&target.audio[t].codec.as_str()) {
+            let n = out_index(TrackId::new(Src::Target, Kind::Audio, t))?;
             cmd.args([format!("-c:a:{n}"), "flac".into()]);
         }
     }
-    let (mut na, mut ns) = (plan.target_audio.len(), plan.target_subs.len());
     for s in sides {
-        let spec = if s.sub {
-            ns += 1;
-            format!("s:{}", ns - 1)
-        } else {
-            na += 1;
-            format!("a:{}", na - 1)
-        };
+        let spec = format!("{}:{}", if s.sub { 's' } else { 'a' }, out_index(s.id)?);
         if let Some(l) = &s.language {
             cmd.args([format!("-metadata:s:{spec}"), format!("language={l}")]);
         }
@@ -586,8 +574,8 @@ fn assemble_ffmpeg(
         };
         cmd.args([format!("-disposition:{spec}"), disp.into()]);
     }
-    for (n, default) in audio_default_flags(plan) {
-        if n < plan.target_audio.len() {
+    for (n, (t, default)) in audio_default_flags(plan).into_iter().enumerate() {
+        if t.source == Src::Target {
             // Clear or set only the default flag on the originals; forced/comment flags stay.
             cmd.args([format!("-disposition:a:{n}"), if default { "+default" } else { "-default" }.into()]);
         }
@@ -602,22 +590,23 @@ fn assemble_ffmpeg(
     run_ffmpeg_progress(cmd, target.duration, "mux", progress)
 }
 
-/// mkvmerge track ids of the target by type (`audio`, `subtitles`), in file order.
-fn mkvmerge_ids(mkvmerge: &Path, target: &Path) -> Result<(Vec<u64>, Vec<u64>)> {
+/// mkvmerge track ids of the target by type (`video`, `audio`, `subtitles`), in file order.
+fn mkvmerge_ids(mkvmerge: &Path, target: &Path) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>)> {
     let mut cmd = crate::tools::command(mkvmerge);
     cmd.arg("-J").arg(target);
     let out = crate::tools::run_capture(&mut cmd)?;
     let v: serde_json::Value = serde_json::from_slice(&out).context("mkvmerge -J returned invalid JSON")?;
-    let (mut a, mut s) = (vec![], vec![]);
+    let (mut vid, mut a, mut s) = (vec![], vec![], vec![]);
     for t in v.get("tracks").and_then(|t| t.as_array()).into_iter().flatten() {
         let id = t.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
         match t.get("type").and_then(|x| x.as_str()) {
+            Some("video") => vid.push(id),
             Some("audio") => a.push(id),
             Some("subtitles") => s.push(id),
             _ => {}
         }
     }
-    Ok((a, s))
+    Ok((vid, a, s))
 }
 
 fn assemble_mkvmerge(
@@ -629,7 +618,7 @@ fn assemble_mkvmerge(
     progress: &dyn Progress,
 ) -> Result<MuxReport> {
     let mkvmerge = tools.mkvmerge.as_ref().context("mkvmerge not found")?;
-    let (aids, sids) = mkvmerge_ids(mkvmerge, &target.path)?;
+    let (vids, aids, sids) = mkvmerge_ids(mkvmerge, &target.path)?;
     if aids.len() != target.audio.len() || sids.len() != target.subtitles.len() {
         bail!(
             "mkvmerge and ffprobe disagree on the target's tracks ({} vs {} audio, {} vs {} subtitles); use --muxer ffmpeg",
@@ -652,10 +641,24 @@ fn assemble_mkvmerge(
     } else {
         cmd.args(["--subtitle-tracks", &ids(&sids, &plan.target_subs)]);
     }
-    for (n, default) in audio_default_flags(plan) {
-        if n < plan.target_audio.len() {
-            cmd.args(["--default-track-flag", &format!("{}:{}", aids[plan.target_audio[n]], u8::from(default))]);
+    for (t, default) in audio_default_flags(plan) {
+        if t.source == Src::Target {
+            cmd.args(["--default-track-flag", &format!("{}:{}", aids[t.order], u8::from(default))]);
         }
+    }
+    if plan.reordered() {
+        // FILE:TRACK pairs; the target is file 0, sidecar k file k + 1. Video first, as by default.
+        let mut order: Vec<String> = vids.iter().map(|v| format!("0:{v}")).collect();
+        for t in plan.order(Kind::Audio).into_iter().chain(plan.order(Kind::Subtitle)) {
+            order.push(match t.source {
+                Src::Target => format!("0:{}", if t.kind == Kind::Audio { aids[t.order] } else { sids[t.order] }),
+                Src::Donor(_) => {
+                    let k = sides.iter().position(|s| s.id == t).context("added track without a sidecar")?;
+                    format!("{}:0", k + 1)
+                }
+            });
+        }
+        cmd.args(["--track-order", &order.join(",")]);
     }
     if plan.tweaks.drop_chapters {
         cmd.arg("--no-chapters");

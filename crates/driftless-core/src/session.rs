@@ -471,6 +471,9 @@ pub struct Session {
     pub target_names: Vec<(Kind, usize, TrackNames)>,
     pub drop_chapters: bool,
     pub drop_attachments: bool,
+    /// Output track order set by the user: `(session donor or None for the target, kind, order)`,
+    /// first in this order; empty = the default order.
+    pub track_order: Vec<(Option<usize>, Kind, usize)>,
     /// Target audio track the analysis uses as reference (`None`: automatic).
     pub target_ref: Option<usize>,
     /// Donor whose offsets the measurement lane shows.
@@ -514,6 +517,7 @@ impl Session {
             target_names: vec![],
             drop_chapters: false,
             drop_attachments: false,
+            track_order: vec![],
             target_ref: None,
             focus_donor: 0,
             mode: Mode::Single,
@@ -582,6 +586,7 @@ impl Session {
         self.target_audio.clear();
         self.target_subs.clear();
         self.target_names.clear();
+        self.track_order.clear();
         self.target_ref = None;
         self.invalidate_all();
         self.probe(None, p);
@@ -607,9 +612,62 @@ impl Session {
         if i < self.donors.len() {
             self.donors.remove(i);
             self.focus_donor = 0;
+            // Session donor indices shift.
+            self.track_order.clear();
             self.invalidate_plan();
             self.step = Step::Sources;
         }
+    }
+
+    /// Move an output track (`donor`: session donor index, `None` for the target) by `delta`
+    /// places among the output tracks of its kind; false when there is no plan or it cannot move.
+    pub fn move_track(&mut self, donor: Option<usize>, kind: Kind, track: usize, delta: isize) -> bool {
+        let Some(pos) = self.output_position(donor, kind, track) else { return false };
+        match pos.checked_add_signed(delta) {
+            Some(to) => self.place_track(donor, kind, track, to),
+            None => false,
+        }
+    }
+
+    /// Position of an output track among the plan's tracks of its kind.
+    pub fn output_position(&self, donor: Option<usize>, kind: Kind, track: usize) -> Option<usize> {
+        let plan = self.plan_ok()?;
+        plan.order(kind).iter().position(|t| self.track_key(t) == (donor, kind, track))
+    }
+
+    fn track_key(&self, t: &TrackId) -> (Option<usize>, Kind, usize) {
+        match t.source {
+            Src::Target => (None, t.kind, t.order),
+            Src::Donor(k) => (Some(self.plan_donors[k]), t.kind, t.order),
+        }
+    }
+
+    /// Put an output track at position `to` among the output tracks of its kind (the others
+    /// close up around it); false when there is no plan, `to` is out of range or nothing changes.
+    pub fn place_track(&mut self, donor: Option<usize>, kind: Kind, track: usize, to: usize) -> bool {
+        let Some(plan) = self.plan_ok() else { return false };
+        let mut order = plan.order(kind);
+        let Some(pos) = self.output_position(donor, kind, track) else { return false };
+        if to >= order.len() || to == pos {
+            return false;
+        }
+        let t = order.remove(pos);
+        order.insert(to, t);
+        let other = if kind == Kind::Audio { Kind::Subtitle } else { Kind::Audio };
+        self.track_order = order.iter().chain(&plan.order(other)).map(|t| self.track_key(t)).collect();
+        self.replan();
+        true
+    }
+
+    /// Whether the output order differs from the default one.
+    pub fn reordered(&self) -> bool {
+        self.plan_ok().is_some_and(|p| p.reordered())
+    }
+
+    /// Back to the default output order.
+    pub fn reset_track_order(&mut self) {
+        self.track_order.clear();
+        self.replan();
     }
 
     fn remember_dir(&mut self, p: &Path) {
@@ -868,6 +926,24 @@ impl Session {
             muxer: Muxer::parse(self.muxer_name()),
             mkvmerge_available: mkvmerge,
             target_names: names(&self.target_names),
+            // Only tracks that are in the output (ticked, from an analyzed donor).
+            order: self
+                .track_order
+                .iter()
+                .filter_map(|&(d, kind, k)| {
+                    let (src, ticks) = match d {
+                        None => (Src::Target, if kind == Kind::Audio { &self.target_audio } else { &self.target_subs }),
+                        Some(i) => {
+                            let d = &self.donors[i];
+                            (
+                                Src::Donor(used.iter().position(|&u| u == i)?),
+                                if kind == Kind::Audio { &d.audio } else { &d.subs },
+                            )
+                        }
+                    };
+                    ticks.get(k).copied().unwrap_or(false).then_some(TrackId::new(src, kind, k))
+                })
+                .collect(),
             tweaks: MuxTweaks {
                 strict_interleave: self.settings.strict_interleave,
                 drop_chapters: self.drop_chapters,

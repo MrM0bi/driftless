@@ -27,7 +27,8 @@ Sources SHALL offer per-file cards with a tick per track and the analysis track 
 adding files by browser, argument, paste or drop, and removing them. Analysis SHALL offer the nudge
 per donor and per segment, the single-offset and gap-filling switches and the spots to check (Enter
 moves the playhead 10 s before the spot and zooms there). Output SHALL offer the file, the tracks in
-output order with default, language (filtered list), title and the expected size of added audio,
+output order with default, language (filtered list), title, moving a track up or down among those
+of its kind (Shift-↑/↓, also `K`/`J`) and the expected size of added audio,
 the audio format (cycled with its size; choices the plan refuses skipped), more options (muxer,
 threshold, strict interleaving, removing chapters or attachments), Mux + verify with a confirmation
 before replacing a file, the result with fixes and checks, and before and after.

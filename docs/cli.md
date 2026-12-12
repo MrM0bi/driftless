@@ -42,6 +42,7 @@ or `s` and the 0-based position among that file's tracks of the kind.
 | `--segment-nudge-ms D1:3=40` | none | extra nudge for one segment of a donor's plan (segments numbered from 1 as in the report); verification expects it |
 | `--strict-interleave` | off | ffmpeg `-max_interleave_delta 0`: wait for every stream when interleaving (silent audio at stream joins). Applied automatically when ffmpeg warns that it forced the interleaving |
 | `--no-chapters`, `--no-attachments` | off | leave the target's chapters / attachments out |
+| `--order D1:a0,T:a0,D1:s0` | kept target tracks, then added ones by donor | output track order, per kind (audio among audio, subtitles among subtitles; video stays first): the listed tracks first, in that order, the rest after them in the default order. Every listed track must be in the output |
 
 Subtitles of a donor are retimed with the same map as its audio (speed and every edit step);
 `mov_text` becomes SRT.

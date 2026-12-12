@@ -4,7 +4,7 @@
 use super::theme::{self, bold, fg};
 use super::{App, EditTarget};
 use driftless_core::lang;
-use driftless_core::plan::{Codec, Kind, Muxer};
+use driftless_core::plan::{Codec, Kind, Muxer, Source};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
 use driftless_core::session::{DefaultPick, Mode, Phase, Session, Step};
@@ -1050,7 +1050,7 @@ fn output(p: &mut P, app: &App) {
     p.blank();
     p.line(vec![
         seg("TRACKS IN THE OUTPUT", bold(theme::FAINT)),
-        seg("  Space default · l lang · t title", fg(theme::FAINT)),
+        seg("  Space default · l lang · t title · Shift ↑↓ reorder", fg(theme::FAINT)),
     ]);
     let t = s.target_info();
     let target_default = t.and_then(|t| t.audio.iter().find(|a| a.default).map(|a| a.order));
@@ -1101,43 +1101,29 @@ fn output(p: &mut P, app: &App) {
             Some(Item::OutTrack(donor, kind, k)),
         );
     };
-    if let Some(t) = t {
-        for &k in &plan.target_audio {
-            let a = &t.audio[k];
-            track(
-                p,
-                None,
-                Kind::Audio,
-                k,
-                a.language.clone(),
-                format!("{} {}", codec_label(&a.codec), channels(a.channels)),
-            );
-        }
-    }
-    for (k, dp) in plan.donors.iter().enumerate() {
-        let i = s.plan_donors[k];
-        for a in &dp.audio {
-            let est = driftless_core::report::approx_size(a.est_bitrate, s.duration()).unwrap_or_default();
-            track(
-                p,
-                Some(i),
-                Kind::Audio,
-                a.track,
-                a.language.clone(),
-                format!("{} {est}", codec_word(a.codec)).trim_end().into(),
-            );
-        }
-    }
-    if let Some(t) = t {
-        for &k in &plan.target_subs {
-            let st = &t.subtitles[k];
-            track(p, None, Kind::Subtitle, k, st.language.clone(), format!("{} subs", codec_label(&st.codec)));
-        }
-    }
-    for (k, dp) in plan.donors.iter().enumerate() {
-        let i = s.plan_donors[k];
-        for x in &dp.subs {
-            track(p, Some(i), Kind::Subtitle, x.track, x.language.clone(), "subs, retimed".into());
+    // In output order.
+    for id in plan.order(Kind::Audio).into_iter().chain(plan.order(Kind::Subtitle)) {
+        let (kind, k) = (id.kind, id.order);
+        match (id.source, kind) {
+            (Source::Target, Kind::Audio) => {
+                let Some(a) = t.and_then(|t| t.audio.get(k)) else { continue };
+                let what = format!("{} {}", codec_label(&a.codec), channels(a.channels));
+                track(p, None, kind, k, a.language.clone(), what);
+            }
+            (Source::Target, Kind::Subtitle) => {
+                let Some(st) = t.and_then(|t| t.subtitles.get(k)) else { continue };
+                track(p, None, kind, k, st.language.clone(), format!("{} subs", codec_label(&st.codec)));
+            }
+            (Source::Donor(d), Kind::Audio) => {
+                let Some(a) = plan.donors[d].audio.iter().find(|a| a.track == k) else { continue };
+                let est = driftless_core::report::approx_size(a.est_bitrate, s.duration()).unwrap_or_default();
+                let what = format!("{} {est}", codec_word(a.codec)).trim_end().into();
+                track(p, Some(s.plan_donors[d]), kind, k, a.language.clone(), what);
+            }
+            (Source::Donor(d), Kind::Subtitle) => {
+                let Some(x) = plan.donors[d].subs.iter().find(|x| x.track == k) else { continue };
+                track(p, Some(s.plan_donors[d]), kind, k, x.language.clone(), "subs, retimed".into());
+            }
         }
     }
 
@@ -1338,11 +1324,10 @@ fn before_after(p: &mut P, app: &App) {
         None => p.line(vec![seg("  reading the new file…", fg(theme::MUTED))]),
         Some(Err(e)) => p.para(e, fg(theme::BAD)),
         Some(Ok(o)) => {
-            let (ka, ks) = (plan.target_audio.len(), plan.target_subs.len());
             for a in &o.audio {
                 let title = a.title.as_deref().map(|x| format!(" \"{x}\"")).unwrap_or_default();
                 let mut v = vec![seg(format!("  {}{title}", audio_text(a, None).0), fg(theme::TEXT))];
-                if a.order >= ka {
+                if plan.is_added(Kind::Audio, a.order) {
                     v.push(seg("  + new", fg(theme::GOOD)));
                 }
                 if a.default {
@@ -1352,7 +1337,7 @@ fn before_after(p: &mut P, app: &App) {
             }
             for x in &o.subtitles {
                 let mut v = vec![seg(format!("  {}", sub_text(x)), fg(theme::TEXT))];
-                if x.order >= ks {
+                if plan.is_added(Kind::Subtitle, x.order) {
                     v.push(seg("  + new", fg(theme::GOOD)));
                 }
                 p.line(v);

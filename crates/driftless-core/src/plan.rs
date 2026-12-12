@@ -319,6 +319,9 @@ pub struct PlanOptions {
     /// Language/title for kept target tracks (`kind`, target order).
     pub target_names: Vec<(Kind, usize, TrackNames)>,
     pub tweaks: MuxTweaks,
+    /// Output order: these tracks first, per kind in the order given; every other output track
+    /// follows in the default order (kept target tracks, then added ones by donor).
+    pub order: Vec<TrackId>,
 }
 
 /// New language or title of a kept target track.
@@ -410,6 +413,11 @@ pub struct Plan {
     pub target_renames: Vec<TargetRename>,
     #[serde(default)]
     pub tweaks: MuxTweaks,
+    /// Output order of the audio and of the subtitle tracks (empty: the default order).
+    #[serde(default)]
+    pub audio_order: Vec<TrackId>,
+    #[serde(default)]
+    pub sub_order: Vec<TrackId>,
 }
 
 impl DonorPlan {
@@ -450,28 +458,53 @@ impl DonorPlan {
 impl Plan {
     /// Every added track in output order (audio first, then subtitles).
     pub fn new_tracks(&self) -> Vec<TrackId> {
-        let mut v = Vec::new();
-        for (i, d) in self.donors.iter().enumerate() {
-            v.extend(d.audio.iter().map(|a| TrackId::new(Source::Donor(i), Kind::Audio, a.track)));
-        }
-        for (i, d) in self.donors.iter().enumerate() {
-            v.extend(d.subs.iter().map(|s| TrackId::new(Source::Donor(i), Kind::Subtitle, s.track)));
+        let mut v = self.order(Kind::Audio);
+        v.extend(self.order(Kind::Subtitle));
+        v.retain(|t| t.source != Source::Target);
+        v
+    }
+
+    /// Output tracks of `kind` in the default order: kept target tracks, then added ones by donor.
+    fn default_order(&self, kind: Kind) -> Vec<TrackId> {
+        let (kept, added): (&[usize], Vec<Vec<usize>>) = match kind {
+            Kind::Audio => {
+                (&self.target_audio, self.donors.iter().map(|d| d.audio.iter().map(|a| a.track).collect()).collect())
+            }
+            Kind::Subtitle => {
+                (&self.target_subs, self.donors.iter().map(|d| d.subs.iter().map(|s| s.track).collect()).collect())
+            }
+        };
+        let mut v: Vec<TrackId> = kept.iter().map(|&k| TrackId::new(Source::Target, kind, k)).collect();
+        for (i, tracks) in added.iter().enumerate() {
+            v.extend(tracks.iter().map(|&t| TrackId::new(Source::Donor(i), kind, t)));
         }
         v
     }
 
+    /// Output tracks of `kind` in output order.
+    pub fn order(&self, kind: Kind) -> Vec<TrackId> {
+        let set = if kind == Kind::Audio { &self.audio_order } else { &self.sub_order };
+        if set.is_empty() { self.default_order(kind) } else { set.clone() }
+    }
+
+    /// Position of a track among the output tracks of its kind.
+    pub fn output_index(&self, t: TrackId) -> Option<usize> {
+        self.order(t.kind).iter().position(|&x| x == t)
+    }
+
+    /// Whether output track `n` of `kind` is an added one (not from the target).
+    pub fn is_added(&self, kind: Kind, n: usize) -> bool {
+        self.order(kind).get(n).is_some_and(|t| t.source != Source::Target)
+    }
+
     /// Output audio index of an added audio track.
     pub fn output_audio_index(&self, donor: usize, track: usize) -> Option<usize> {
-        let mut n = self.target_audio.len();
-        for (i, d) in self.donors.iter().enumerate() {
-            for a in &d.audio {
-                if i == donor && a.track == track {
-                    return Some(n);
-                }
-                n += 1;
-            }
-        }
-        None
+        self.output_index(TrackId::new(Source::Donor(donor), Kind::Audio, track))
+    }
+
+    /// Whether the output order differs from the default one.
+    pub fn reordered(&self) -> bool {
+        [Kind::Audio, Kind::Subtitle].iter().any(|&k| self.order(k) != self.default_order(k))
     }
 
     pub fn audio_count(&self) -> usize {
@@ -565,7 +598,7 @@ impl Plan {
             }
         }
         let output = o.output.clone().unwrap_or_else(|| crate::mux::default_output(&target.path, &langs));
-        Ok(Plan {
+        let mut plan = Plan {
             target: target.path.clone(),
             output,
             target_audio,
@@ -576,7 +609,33 @@ impl Plan {
             muxer_reason,
             target_renames: target_renames(target, &o.target_names)?,
             tweaks: o.tweaks.clone(),
-        })
+            audio_order: vec![],
+            sub_order: vec![],
+        };
+        plan.set_order(&o.order)?;
+        Ok(plan)
+    }
+
+    /// Put `first` at the front of the output order, per kind; the other tracks follow in the
+    /// default order.
+    pub fn set_order(&mut self, first: &[TrackId]) -> anyhow::Result<()> {
+        if let Some(t) = first.iter().find(|t| !self.default_order(t.kind).contains(t)) {
+            anyhow::bail!("cannot order {}: it is not a track of the output", t.label());
+        }
+        for kind in [Kind::Audio, Kind::Subtitle] {
+            let mut v: Vec<TrackId> = Vec::new();
+            for t in first.iter().filter(|t| t.kind == kind) {
+                if !v.contains(t) {
+                    v.push(*t);
+                }
+            }
+            v.extend(self.default_order(kind).into_iter().filter(|t| !first.contains(t)));
+            match kind {
+                Kind::Audio => self.audio_order = v,
+                Kind::Subtitle => self.sub_order = v,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -794,6 +853,80 @@ mod tests {
         assert_eq!(flac_bits("eac3"), 16);
         assert_eq!(flac_bits("truehd"), 24);
         assert_eq!(flac_bits("pcm_s24le"), 24);
+    }
+
+    fn plan_with(target_audio: Vec<usize>, target_subs: Vec<usize>, donors: Vec<(Vec<usize>, Vec<usize>)>) -> Plan {
+        let audio = |t: usize| NewAudio {
+            track: t,
+            language: None,
+            title: None,
+            codec: Codec::Flac,
+            codec_reason: String::new(),
+            bitrate: None,
+            sample_rate: 48_000,
+            channels: 2,
+            default: false,
+            bits: 16,
+            est_bitrate: None,
+        };
+        let sub = |t: usize| NewSub { track: t, codec: "subrip".into(), language: None, title: None, forced: false };
+        Plan {
+            target: "t.mkv".into(),
+            output: "o.mkv".into(),
+            target_audio,
+            target_subs,
+            donors: donors
+                .into_iter()
+                .map(|(a, s)| DonorPlan {
+                    donor: "d.mkv".into(),
+                    target_ref_track: 0,
+                    speed: Speed::ONE,
+                    segments: vec![PlanSegment { start: 0.0, offset: 0.0 }],
+                    nudge: 0.0,
+                    segment_nudges: vec![0.0],
+                    gaps: vec![],
+                    fill: false,
+                    fill_gain_db: 0.0,
+                    audio: a.into_iter().map(audio).collect(),
+                    subs: s.into_iter().map(sub).collect(),
+                })
+                .collect(),
+            default_audio: None,
+            muxer: Muxer::Ffmpeg,
+            muxer_reason: String::new(),
+            target_renames: vec![],
+            tweaks: MuxTweaks::default(),
+            audio_order: vec![],
+            sub_order: vec![],
+        }
+    }
+
+    #[test]
+    fn orders_output_tracks() {
+        let id = |s: &str| TrackId::parse(s).unwrap();
+        let labels = |v: Vec<TrackId>| v.iter().map(|t| t.label()).collect::<Vec<_>>().join(",");
+        let mut p = plan_with(vec![0, 2], vec![1], vec![(vec![1], vec![0]), (vec![0], vec![])]);
+        // Default: kept target tracks, then added ones by donor.
+        assert_eq!(labels(p.order(Kind::Audio)), "T:a0,T:a2,D1:a1,D2:a0");
+        assert_eq!(labels(p.order(Kind::Subtitle)), "T:s1,D1:s0");
+        assert!(!p.reordered());
+        assert_eq!(p.output_audio_index(1, 0), Some(3));
+        // Listed tracks first, per kind; the rest keep their default order.
+        p.set_order(&[id("D2:a0"), id("D1:s0"), id("T:a2")]).unwrap();
+        assert_eq!(labels(p.order(Kind::Audio)), "D2:a0,T:a2,T:a0,D1:a1");
+        assert_eq!(labels(p.order(Kind::Subtitle)), "D1:s0,T:s1");
+        assert!(p.reordered());
+        assert_eq!(p.output_audio_index(1, 0), Some(0));
+        assert_eq!(p.output_index(id("T:a0")), Some(2));
+        assert_eq!(labels(p.new_tracks()), "D2:a0,D1:a1,D1:s0");
+        // A track that is not in the output cannot be ordered.
+        assert!(p.set_order(&[id("T:a1")]).is_err());
+        assert!(p.set_order(&[id("D3:a0")]).is_err());
+        // Verification looks for the added tracks where the order put them.
+        let e = crate::verify::Expected::from_plan(&p);
+        assert_eq!(e.new_audio.iter().map(|a| a.output_track).collect::<Vec<_>>(), [3, 0]);
+        assert_eq!(e.new_subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0]);
+        assert!(p.is_added(Kind::Audio, 0) && !p.is_added(Kind::Audio, 1));
     }
 
     #[test]

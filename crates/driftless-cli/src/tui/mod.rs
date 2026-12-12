@@ -886,6 +886,16 @@ impl App {
                 }
             }
             KeyCode::Char('q') => self.request_quit(),
+            // Shift-Up/Down or K/J on an output track: move it in the output order.
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('K') | KeyCode::Char('J')
+                if (shift || matches!(k.code, KeyCode::Char(_))) && matches!(item, Some(Item::OutTrack(..))) =>
+            {
+                let Some(Item::OutTrack(d, kind, t)) = item else { return };
+                let up = matches!(k.code, KeyCode::Up | KeyCode::Char('K'));
+                if !self.s.busy() && !self.s.move_track(d, kind, t, if up { -1 } else { 1 }) {
+                    self.toast(if up { "already first" } else { "already last" });
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_cursor(1),
             KeyCode::PageUp => self.move_cursor(-10),

@@ -115,7 +115,7 @@ start playback 10 s before it.
 ### Requirement: Output and verification
 
 The output step SHALL show the file (name, folder, Save as), the tracks in output order
-with a "default" switch per audio track and, per track (target and added), a language combo box
+with a grip per row that drags a track to another place among those of its kind (a line shows where it lands), a "default" switch per audio track and, per track (target and added), a language combo box
 (type-to-filter, Enter picks; known languages and Undetermined) and an editable title, the expected
 size of each added audio track, the audio format (every codec with what the added audio would come
 to; choices the plan refuses greyed out), the muxer and threshold, more options on request (muxer, threshold, strict interleaving, removing chapters or attachments), and Mux + verify, asking before replacing an existing file. The result SHALL show
