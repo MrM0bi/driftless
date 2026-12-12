@@ -4,6 +4,7 @@
 
 use crate::analyze::{self, Analysis, AnalyzeOptions};
 use crate::pipeline::{self, MuxOptions};
+use crate::plan::Kind;
 use crate::verify::{Verdict, Verification};
 use crate::{MediaInfo, Plan, PlanOptions, Progress, Tools, probe, report};
 use anyhow::Result;
@@ -371,7 +372,8 @@ pub struct RunOptions {
     pub dry_run: bool,
 }
 
-/// Languages the chosen (or automatic) audio picks would add, per added track.
+/// Languages the chosen (or automatic) audio picks would add, per added track: the language given
+/// for the track, else its tag, else guessed from the file name.
 pub fn added_languages(t: &MediaInfo, donors: &[MediaInfo], plan: &PlanOptions) -> Vec<Option<String>> {
     let mut v = Vec::new();
     for (i, d) in donors.iter().enumerate() {
@@ -380,9 +382,12 @@ pub fn added_languages(t: &MediaInfo, donors: &[MediaInfo], plan: &PlanOptions) 
             None => analyze::pick_dub_track(t, d, None).map(|x| vec![x]).unwrap_or_default(),
         };
         v.extend(picks.iter().map(|&k| {
-            d.audio
-                .get(k)
-                .and_then(|a| a.language.clone())
+            let chosen = plan.donors.get(i).and_then(|o| crate::plan::names_for(o, Kind::Audio, k).language);
+            chosen
+                .as_deref()
+                .and_then(crate::lang::normalize)
+                .map(|l| l.bib.to_string())
+                .or_else(|| d.audio.get(k).and_then(|a| a.language.clone()))
                 .or_else(|| crate::lang::guess_from_filename(&d.path).map(|l| l.bib.to_string()))
         }));
     }
@@ -479,6 +484,48 @@ mod tests {
 
     fn paths(v: &[&str]) -> Vec<PathBuf> {
         v.iter().map(PathBuf::from).collect()
+    }
+
+    fn info(path: &str, langs: &[Option<&str>]) -> MediaInfo {
+        let audio = langs
+            .iter()
+            .enumerate()
+            .map(|(k, l)| crate::probe::AudioStream {
+                index: k + 1,
+                order: k,
+                codec: "aac".into(),
+                channels: 2,
+                channel_layout: None,
+                sample_rate: 48_000,
+                language: l.map(String::from),
+                title: None,
+                default: k == 0,
+                bit_rate: None,
+                initial_padding: 0,
+                priming: 0,
+            })
+            .collect();
+        MediaInfo {
+            path: path.into(),
+            format: "matroska".into(),
+            duration: 0.0,
+            video: None,
+            audio,
+            subtitles: vec![],
+            attached_pics: vec![],
+        }
+    }
+
+    #[test]
+    fn a_given_language_names_the_added_track() {
+        use crate::plan::{ALL_TRACKS, DonorOptions, TrackNames};
+        let t = info("/t/Film.mkv", &[Some("eng")]);
+        let d = info("/d/Film.mp4", &[None]);
+        let mut plan = PlanOptions { donors: vec![DonorOptions::default()], ..PlanOptions::default() };
+        assert_eq!(added_languages(&t, std::slice::from_ref(&d), &plan), vec![None]);
+        let names = TrackNames { language: Some("deu".into()), title: None };
+        plan.donors[0].names = vec![(Kind::Audio, ALL_TRACKS, names)];
+        assert_eq!(added_languages(&t, &[d], &plan), vec![Some("ger".to_string())]);
     }
 
     #[test]

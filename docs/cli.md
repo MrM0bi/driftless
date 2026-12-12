@@ -93,7 +93,8 @@ title (half the words shared, well ahead of the next file). A donor file matched
 stays with the strongest match. Earlier outputs (`Film.ger.mkv` next to `Film.mkv`) are not targets.
 Then per pair: skip if the target already has every language
 that would be added, or if the output exists (without `--force`); else analyze, mux and verify like
-`mux`. Track options apply to every pair; `-o` is replaced by `--out-dir` (default: next to each
+`mux`. Track options apply to every pair (`--lang ger --title Deutsch` names every added dub, and
+counts as its language for the skip and the output name); `-o` is replaced by `--out-dir` (default: next to each
 target). `--dry-run` only prints the pairing and what would be done. Ends with a summary table; exit
 code 2 if any pair failed verification, 1 if any errored. `--report FILE` writes the table as JSON.
 
@@ -124,8 +125,9 @@ queue. Before any folder is chosen, the panel shows the folder layout it expects
 (`Targets/`, `Donors/` and `Output/` in a folder you choose; the output folder is then used). Then the target folder, donor folders (`a`, or
 paste/drop), the output folder, the options and the pairs are on the left; the right side shows the
 selected pair: its donor files and how they were matched, the result and, after a mux, a drift graph
-per donor (the analysis against the verification). Enter on a pair chooses its donor files by hand
-(or leaves the target out); F6 runs the queue, Esc cancels after removing the running pair's partial
+per donor (the analysis against the verification). Each donor folder card has a `Dub` row: `l` picks the
+language of the track it adds, `t` its title (empty: automatic), Del resets both. Enter on a pair
+chooses its donor files by hand (or leaves the target out); F6 runs the queue, Esc cancels after removing the running pair's partial
 output.
 
 | Key | Action |

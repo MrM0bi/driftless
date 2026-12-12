@@ -1121,7 +1121,7 @@ fn popup(f: &mut Frame, app: &mut App) {
                 hits.push((line, Hit::Popup(k)));
             }
         }
-        Popup::Lang { filter, sel, .. } => {
+        Popup::Lang { filter, sel, track, .. } => {
             let r = centered(area, 44, 22);
             app.hits.push((area, Hit::Popup(usize::MAX)));
             hits.push((r, Hit::Popup(INSIDE)));
@@ -1129,7 +1129,7 @@ fn popup(f: &mut Frame, app: &mut App) {
             let buf = f.buffer_mut();
             let x = put(buf, inner.x, inner.y, "Find: ", fg(theme::MUTED));
             put(buf, x, inner.y, &format!("{filter}▏"), Style::new().fg(theme::TEXT).bg(theme::SELECT));
-            let all = App::lang_matches(filter);
+            let all = App::lang_matches(filter, *track == driftless_core::plan::ALL_TRACKS);
             let rows = inner.height.saturating_sub(2) as usize;
             let top = sel.saturating_sub(rows.saturating_sub(1));
             for (k, (_, label)) in all.iter().enumerate().skip(top).take(rows) {

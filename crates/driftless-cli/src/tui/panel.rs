@@ -5,7 +5,7 @@ use super::theme::{self, bold, fg};
 use super::{App, EditTarget};
 use driftless_core::fit::DriftMode;
 use driftless_core::lang;
-use driftless_core::plan::{Codec, Kind, Muxer, Source};
+use driftless_core::plan::{ALL_TRACKS, Codec, Kind, Muxer, Source};
 use driftless_core::probe::{AudioStream, MediaInfo, SubtitleStream};
 use driftless_core::report::hms;
 use driftless_core::session::{DefaultPick, Mode, Phase, Session, Step};
@@ -57,6 +57,8 @@ pub enum Item {
     OutDir,
     /// Batch mode: a row of the queue (Enter chooses its donor files).
     Pair(usize),
+    /// Batch mode: a donor folder's dub language (l) and title (t, Enter); Del resets both.
+    BatchNames(usize),
     /// Hide an optional installation notice (by check name).
     HideNotice(String),
 }
@@ -561,6 +563,25 @@ fn batch(p: &mut P, app: &App) {
         p.card_top(title, vec![], c, Some(Item::Folder(Some(i))));
         p.card_text(&d.display().to_string(), fg(theme::MUTED), c);
         p.card_text(&media_count(s, i + 1), fg(theme::FAINT), c);
+        let n = f.names(i);
+        let code = n.language.as_deref().and_then(lang::normalize).map(|l| l.bib).unwrap_or("auto");
+        let title = match &app.edit {
+            Some(e) if e.target == EditTarget::Title(Some(i), Kind::Audio, ALL_TRACKS) => editing(&e.buf),
+            _ => match n.title {
+                Some(x) => keyed(x, fg(theme::TEXT), KeyCode::Char('t')),
+                None => keyed("automatic title", fg(theme::FAINT).add_modifier(Modifier::ITALIC), KeyCode::Char('t')),
+            },
+        };
+        p.card_row(
+            vec![
+                seg("Dub ", fg(theme::MUTED)),
+                keyed(format!("{code} "), fg(theme::TEXT_2), KeyCode::Char('l')),
+                title,
+            ],
+            vec![seg(if busy { "" } else { "l lang · t title" }, fg(theme::FAINT))],
+            Some(Item::BatchNames(i)),
+            c,
+        );
         p.card_bottom(c);
     }
     if f.targets.is_some() && !busy {

@@ -14,7 +14,7 @@ use driftless_core::Tools;
 use driftless_core::analyze::SegmentOptions;
 use driftless_core::fit::DriftMode;
 use driftless_core::lang;
-use driftless_core::plan::Kind;
+use driftless_core::plan::{ALL_TRACKS, Kind};
 use driftless_core::session::{self, DefaultPick, Mode, Session, Settings, Step, Update};
 use panel::{Act, Adv, Item, Row};
 use picker::{Picker, Purpose};
@@ -613,6 +613,7 @@ impl App {
             Item::HideNotice(_) => self.toggle(it),
             Item::AddFolder => self.add_folder(),
             Item::OutDir if !busy => self.open_picker(Purpose::BatchOutFolder),
+            Item::BatchNames(i) if !busy => self.edit_title(Some(i), Kind::Audio, ALL_TRACKS),
             Item::Pair(k) if !busy => {
                 if self.s.folders.rows.get(k).is_some_and(|r| !r.donors.is_empty()) {
                     self.popup = Some(Popup::Pair { row: k, sel: 0 });
@@ -798,7 +799,13 @@ impl App {
         }
     }
 
+    /// Edit a track's title; `ALL_TRACKS` of donor `i`: the batch dub of donor folder `i`.
     fn edit_title(&mut self, donor: Option<usize>, kind: Kind, track: usize) {
+        if let (Some(i), ALL_TRACKS) = (donor, track) {
+            let buf = self.s.folders.names(i).title.unwrap_or_default();
+            self.edit = Some(Edit { target: EditTarget::Title(donor, kind, track), buf });
+            return;
+        }
         let names = match donor {
             None => &self.s.target_names,
             Some(i) => &self.s.donors[i].names,
@@ -809,6 +816,9 @@ impl App {
     }
 
     fn names_mut(&mut self, donor: Option<usize>, kind: Kind, track: usize) -> &mut driftless_core::plan::TrackNames {
+        if let (Some(i), ALL_TRACKS) = (donor, track) {
+            return self.s.folders.names_mut(i);
+        }
         let names = match donor {
             None => &mut self.s.target_names,
             Some(i) => &mut self.s.donors[i].names,
@@ -936,6 +946,7 @@ impl App {
                 Some(Item::Folder(None)) if !self.s.busy() => self.s.remove_batch_targets(),
                 Some(Item::Folder(Some(i))) if !self.s.busy() => self.s.remove_batch_donors(i),
                 Some(Item::OutDir) if !self.s.busy() => self.s.folders.out_dir = None,
+                Some(Item::BatchNames(i)) if !self.s.busy() => *self.s.folders.names_mut(i) = Default::default(),
                 Some(Item::File(None)) if !self.s.busy() => {
                     self.s.remove_target();
                     self.levels = Levels::default();
@@ -967,10 +978,16 @@ impl App {
                 Some(Item::OutTrack(d, kind, k)) if !self.s.busy() => {
                     self.popup = Some(Popup::Lang { donor: d, kind, track: k, filter: String::new(), sel: 0 })
                 }
+                Some(Item::BatchNames(i)) if !self.s.busy() => {
+                    let track = ALL_TRACKS;
+                    self.popup =
+                        Some(Popup::Lang { donor: Some(i), kind: Kind::Audio, track, filter: String::new(), sel: 0 })
+                }
                 _ => self.toast("l works on a track row of the output"),
             },
             KeyCode::Char('t') => match item {
                 Some(Item::OutTrack(d, kind, k)) if !self.s.busy() => self.edit_title(d, kind, k),
+                Some(Item::BatchNames(i)) if !self.s.busy() => self.edit_title(Some(i), Kind::Audio, ALL_TRACKS),
                 _ => self.toast("t works on a track row of the output"),
             },
             KeyCode::Char('o') if self.s.step == Step::Output => self.toggle(Item::More),
@@ -1125,7 +1142,8 @@ impl App {
         }
     }
 
-    pub fn lang_matches(filter: &str) -> Vec<(&'static str, String)> {
+    /// Languages matching `filter`; with `auto`, an "Automatic" entry (an empty code) first.
+    pub fn lang_matches(filter: &str, auto: bool) -> Vec<(&'static str, String)> {
         let f = filter.trim().to_lowercase();
         let mut all: Vec<&lang::Lang> = lang::LANGS
             .iter()
@@ -1140,6 +1158,9 @@ impl App {
             .collect();
         all.sort_by_key(|l| l.name);
         let mut v: Vec<(&'static str, String)> = Vec::new();
+        if auto && f.is_empty() {
+            v.push(("", "Automatic (the track's language)".into()));
+        }
         if f.is_empty() || "undetermined".starts_with(&f) || f == "und" {
             v.push(("und", "Undetermined".into()));
         }
@@ -1173,11 +1194,11 @@ impl App {
                 self.popup = Some(Popup::Pair { row, sel });
             }
             Popup::Lang { donor, kind, track, mut filter, mut sel } => {
-                let n = Self::lang_matches(&filter).len();
+                let n = Self::lang_matches(&filter, track == ALL_TRACKS).len();
                 match k.code {
                     KeyCode::Esc => return,
                     KeyCode::Enter => {
-                        if let Some((code, _)) = Self::lang_matches(&filter).get(sel) {
+                        if let Some((code, _)) = Self::lang_matches(&filter, track == ALL_TRACKS).get(sel) {
                             self.names_mut(donor, kind, track).language = Some(code.to_string());
                             self.s.replan();
                         }
@@ -1303,8 +1324,8 @@ impl App {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = m.kind == MouseEventKind::ScrollUp;
-                if let Some(Popup::Lang { sel, filter, .. }) = &mut self.popup {
-                    let n = Self::lang_matches(filter).len();
+                if let Some(Popup::Lang { sel, filter, track, .. }) = &mut self.popup {
+                    let n = Self::lang_matches(filter, *track == ALL_TRACKS).len();
                     *sel = if up { sel.saturating_sub(3) } else { (*sel + 3).min(n.saturating_sub(1)) };
                 } else if let Some(Popup::Picker(p)) = &mut self.popup {
                     p.scroll(if up { -3 } else { 3 });
@@ -1339,7 +1360,7 @@ impl App {
         match self.popup.take() {
             Some(Popup::Pair { row, .. }) => self.choose_pair(row, n),
             Some(Popup::Lang { donor, kind, track, filter, .. }) => {
-                if let Some((code, _)) = Self::lang_matches(&filter).get(n) {
+                if let Some((code, _)) = Self::lang_matches(&filter, track == ALL_TRACKS).get(n) {
                     self.names_mut(donor, kind, track).language = Some(code.to_string());
                     self.s.replan();
                 }

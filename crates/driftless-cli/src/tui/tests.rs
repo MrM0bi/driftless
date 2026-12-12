@@ -136,11 +136,11 @@ fn paths_parse_quoted_escaped_and_per_line() {
 
 #[test]
 fn language_filter_finds_by_name_and_code() {
-    let v = App::lang_matches("germ");
+    let v = App::lang_matches("germ", false);
     assert_eq!(v.first().map(|x| x.0), Some("ger"));
-    let v = App::lang_matches("fre");
+    let v = App::lang_matches("fre", false);
     assert!(v.iter().any(|x| x.0 == "fre"));
-    assert_eq!(App::lang_matches("").first().map(|x| x.0), Some("und"));
+    assert_eq!(App::lang_matches("", false).first().map(|x| x.0), Some("und"));
 }
 
 #[test]
@@ -190,6 +190,43 @@ fn batch_mode_pairs_and_pairs_by_hand() {
     assert!(a.s.folders.donors.is_empty());
     key(&mut a, KeyCode::F(2));
     assert_eq!(a.s.mode, Mode::Single);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn batch_mode_names_the_dub_per_donor_folder() {
+    let root = std::env::temp_dir().join(format!("driftless-tui-names-{}", std::process::id()));
+    let (t, d) = (root.join("t"), root.join("d"));
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    let mut a = app();
+    key(&mut a, KeyCode::F(7));
+    a.add_folders(vec![t.clone(), d.clone()]);
+    let s = screen(&mut a);
+    assert!(s.contains("Dub auto automatic title"), "{s}");
+    while a.current() != Some(Item::BatchNames(0)) {
+        key(&mut a, KeyCode::Down);
+        screen(&mut a);
+    }
+    // l opens the language list (Automatic first), typing narrows it, Enter picks.
+    key(&mut a, KeyCode::Char('l'));
+    assert!(screen(&mut a).contains("Automatic (the track's language)"));
+    for c in "germ".chars() {
+        key(&mut a, KeyCode::Char(c));
+    }
+    key(&mut a, KeyCode::Enter);
+    // t edits the title.
+    key(&mut a, KeyCode::Char('t'));
+    for c in "Deutsch".chars() {
+        key(&mut a, KeyCode::Char(c));
+    }
+    key(&mut a, KeyCode::Enter);
+    assert!(screen(&mut a).contains("Dub ger Deutsch"));
+    let n = &a.s.batch_options().plan.donors[0].names[0].2;
+    assert_eq!((n.language.as_deref(), n.title.as_deref()), (Some("ger"), Some("Deutsch")));
+    // Del goes back to automatic.
+    key(&mut a, KeyCode::Delete);
+    assert!(a.s.batch_options().plan.donors[0].names.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
 

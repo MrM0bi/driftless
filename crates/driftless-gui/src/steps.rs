@@ -1160,7 +1160,7 @@ fn names_editor(
     };
     let mut changed = false;
     ui.add_enabled_ui(!busy, |ui| {
-        if let Some(code) = lang_combo(ui, (salt, kind as u8, track), language) {
+        if let Some(code) = lang_combo(ui, (salt, kind as u8, track), language, None) {
             names[pos].2.language = Some(code);
             changed = true;
         }
@@ -1185,11 +1185,17 @@ fn names_editor(
 
 /// Language combo box. The popup starts with a filter field that has the keyboard focus: typing
 /// narrows the list (name or code), Enter picks the first match. Returns the chosen ISO 639-2/B
-/// code (`und` for undetermined).
-fn lang_combo(ui: &mut egui::Ui, salt: impl std::hash::Hash, current: Option<&str>) -> Option<String> {
+/// code (`und` for undetermined). With `auto`, no language shows that label and the list starts
+/// with it (chosen: an empty code).
+pub(crate) fn lang_combo(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash,
+    current: Option<&str>,
+    auto: Option<&str>,
+) -> Option<String> {
     let id = ui.make_persistent_id(("lang-combo", salt));
     let current = current.and_then(lang::normalize);
-    let shown = current.map(|l| l.name).unwrap_or("Undetermined");
+    let shown = current.map(|l| l.name).or(auto).unwrap_or("Undetermined");
     let mut picked = None;
     ui.set_min_width(128.0);
     let resp = egui::ComboBox::from_id_salt(id).width(124.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
@@ -1222,7 +1228,12 @@ fn lang_combo(ui: &mut egui::Ui, salt: impl std::hash::Hash, current: Option<&st
             picked = all.first().map(|l| l.bib.to_string()).or(und_matches.then(|| "und".to_string()));
             ui.close();
         }
-        if und_matches && ui.selectable_label(current.is_none(), "Undetermined").clicked() {
+        if let Some(a) = auto.filter(|_| f.is_empty()) {
+            if ui.selectable_label(current.is_none(), a).clicked() {
+                picked = Some(String::new());
+            }
+        }
+        if und_matches && ui.selectable_label(current.is_none() && auto.is_none(), "Undetermined").clicked() {
             picked = Some("und".into());
         }
         for l in all {
