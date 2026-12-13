@@ -192,8 +192,9 @@ impl Check {
 const ENCODERS: &[&str] = &["flac", "aac", "ac3", "eac3", "libopus"];
 
 /// Check the external tools: ffmpeg and ffprobe (with the encoders and the `setts` bitstream
-/// filter driftless uses), mkvmerge, and on Linux `xdg-open`. Runs ffmpeg twice (fast). Front ends
-/// add their own system checks (the GUI: file dialogs, audio output).
+/// filter driftless uses), mkvmerge, on Linux `xdg-open`, and the envelope cache's size. Runs
+/// ffmpeg twice (fast). Front ends add their own system checks (the GUI: file dialogs, audio
+/// output).
 pub fn check() -> Vec<Check> {
     let mut v = Vec::new();
     match find("ffmpeg", "DRIFTLESS_FFMPEG") {
@@ -248,6 +249,7 @@ pub fn check() -> Vec<Check> {
             }
         });
     }
+    v.push(crate::cache::check());
     v
 }
 

@@ -6,6 +6,7 @@ driftless [FILE]                   # terminal UI (same as `driftless tui`)
 driftless tui     [TARGET] [DONOR...]
 driftless mcp                      # MCP server on stdin/stdout for AI agents (docs/agents.md)
 driftless doctor  [--json]         # is everything installed? where to get what is missing
+driftless cache clear [--json]     # delete the envelope cache
 driftless analyze TARGET DONOR... [analysis] [tracks] [--json]
 driftless mux     TARGET DONOR... [analysis] [tracks] [--threshold-ms 40] [--keep-failed] [--force]
                                   [--integrity] [--report FILE]
@@ -104,11 +105,22 @@ Checks what driftless needs and prints one line per item: `ok`, `MISSING` (requi
 with where it was found or what does not work without it, and a download link for what is missing.
 Checked: ffmpeg (found, runs, has the FLAC encoder and the `setts` filter; AAC, AC3, E-AC3 and libopus
 encoders only matter for `--codec`), ffprobe, mkvmerge (optional), on Linux `xdg-open` (optional,
-"show in folder"). Lookup for the tools: `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` /
+"show in folder"), and an always-`ok` line for the envelope cache (folder, size, file count). Lookup for the tools: `DRIFTLESS_FFMPEG` / `DRIFTLESS_FFPROBE` /
 `DRIFTLESS_MKVMERGE`, next to the executable or in its `ffmpeg` folder, then PATH. `--json` prints the
 list (`name`, `ok`, `required`, `detail`, `url`). Exit code 1 when something required is missing. The
 GUI and the TUI run the same check at start and show what is missing as notices (the GUI adds the
 audio output device and, on Linux, the file-dialog portal); optional notices can be hidden for good.
+
+## cache
+
+The analysis caches the decoded audio level of every track it reads, in
+`<cache dir>/driftless/cache` (Windows `%LOCALAPPDATA%\driftless\cache`, Linux
+`~/.cache/driftless/cache`; about 29 MB per 2 h track, twice that for stereo). Entries unused for
+7 days are deleted, then the least recently used ones until at most 2 GB remain: after every
+`analyze`, `mux`, `verify` and `batch` (also when the MCP server runs them), and when the GUI or TUI
+starts and after each of their mux or batch jobs. `--no-cache` neither reads nor writes it.
+`driftless cache clear` deletes every entry and prints what it freed (`--json`:
+`{ "files": N, "bytes": B }`); the GUI's log panel has the same as a button.
 
 ## tui
 

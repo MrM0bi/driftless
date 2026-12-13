@@ -24,13 +24,20 @@ with a message naming the download page and the variable.
 version; or what does not work without it) and, when missing, a download link: ffmpeg (found and
 runs; required), its FLAC encoder (required), its AAC/AC3/E-AC3/libopus encoders (optional, only for
 `--codec`), its `setts` bitstream filter (optional: subtitle retiming), ffprobe (required), mkvmerge
-(optional) and on Linux `xdg-open` (optional: "show in folder"). The GUI SHALL add an audio output
-device and, on Linux, the XDG desktop portal's file chooser (both optional).
+(optional) and on Linux `xdg-open` (optional: "show in folder"). It SHALL end with an always-ok,
+optional line for the envelope cache: its folder, size and file count, and the prune limits. The GUI
+SHALL add an audio output device and, on Linux, the XDG desktop portal's file chooser (both
+optional).
 
 #### Scenario: No mkvmerge
 - **WHEN** mkvmerge is not installed
 - **THEN** the check lists it as optional and missing, says Matroska outputs are muxed by ffmpeg
   instead, and links to mkvtoolnix.download
+
+#### Scenario: Cache size in doctor
+- **WHEN** the user runs `driftless doctor` with 1.2 GB cached
+- **THEN** a line `envelope cache: <folder>: 1.2 GB in N files (unused entries kept 7 days, at most
+  2.0 GB)` is printed and does not affect the exit code
 
 ### Requirement: Shown in every front end
 

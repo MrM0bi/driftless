@@ -28,7 +28,7 @@ impl Default for MuxOptions {
             keep_failed: false,
             force: false,
             integrity: false,
-            cache_dir: crate::decode::default_cache_dir(),
+            cache_dir: crate::cache::dir(),
         }
     }
 }

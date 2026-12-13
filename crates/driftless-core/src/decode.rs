@@ -15,7 +15,7 @@ use crate::probe::AudioStream;
 use crate::{Progress, Tools};
 use anyhow::{Context, Result, bail};
 use std::io::{BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 pub const DECODE_RATE: u32 = 8000;
@@ -44,11 +44,6 @@ impl Envelope {
     pub fn duration(&self) -> f64 {
         self.data.len() as f64 / ENV_RATE
     }
-}
-
-/// Where cached envelopes live; `None` disables caching.
-pub fn default_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("driftless"))
 }
 
 /// The filter every decode starts with: `aresample=async=1:first_pts=0` puts sample 0 at container
@@ -86,6 +81,10 @@ pub fn envelope(
                 Some(None)
             };
             if let Some(side) = side {
+                crate::cache::touch(f);
+                if stereo {
+                    crate::cache::touch(fs);
+                }
                 progress.info(&format!("using cached envelope for {}", name(path)));
                 return Ok(Envelope { data: bytes_to_f32(&bytes), side });
             }

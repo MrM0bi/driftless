@@ -473,6 +473,8 @@ enum Msg {
     Failed(String),
     /// The installation check finished.
     Checks(Vec<Check>),
+    /// The envelope cache was pruned: what it removed, what it holds now.
+    CachePruned(crate::cache::Stats, crate::cache::Stats),
     /// Folder batch: row `k` changed state; the batch ended (cancelled or not).
     BatchRow(usize, RowState),
     BatchDone(bool),
@@ -554,6 +556,8 @@ pub struct Session {
     pub folders: Folders,
     /// The installation check ([`Session::run_checks`]); empty until it has run.
     pub install: Vec<Check>,
+    /// Bytes in the envelope cache; `None` until measured, or when there is no cache folder.
+    pub cache_size: Option<u64>,
     /// Per donor: the latest re-segmentation job, and whether one is running / wanted again.
     reseg: Vec<(u64, bool, bool)>,
     cancel: Arc<AtomicBool>,
@@ -597,6 +601,7 @@ impl Session {
             mode: Mode::Single,
             folders: Folders::default(),
             install: vec![],
+            cache_size: None,
             reseg: vec![],
             cancel: Arc::new(AtomicBool::new(false)),
             wake,
@@ -1454,16 +1459,41 @@ impl Session {
         }
     }
 
-    /// Check the installation in the background ([`crate::tools::check`] plus the front end's
-    /// `extra` checks); problems go to the log and to [`Session::notices`].
+    /// Prune the envelope cache, then check the installation, in the background
+    /// ([`crate::tools::check`] plus the front end's `extra` checks); problems go to the log and to
+    /// [`Session::notices`].
     pub fn run_checks(&self, extra: impl FnOnce() -> Vec<Check> + Send + 'static) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
+            if let Some(d) = crate::cache::dir() {
+                let _ = tx.send(Msg::CachePruned(crate::cache::prune(&d), crate::cache::stats(&d)));
+            }
             let mut v = crate::tools::check();
             v.extend(extra());
             let _ = tx.send(Msg::Checks(v));
             wake();
         });
+    }
+
+    /// Prune the envelope cache in the background (after a job wrote to it).
+    fn prune_cache(&self) {
+        let Some(d) = crate::cache::dir() else { return };
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::CachePruned(crate::cache::prune(&d), crate::cache::stats(&d)));
+            wake();
+        });
+    }
+
+    /// Delete every envelope cache entry and log what was freed. Not while a job runs.
+    pub fn clear_cache(&mut self) {
+        let Some(d) = crate::cache::dir() else { return };
+        if self.busy() {
+            return;
+        }
+        let r = crate::cache::clear(&d);
+        self.log(LogKind::Normal, format!("cache cleared: {} in {} files", report::size(r.bytes), r.files));
+        self.cache_size = Some(crate::cache::stats(&d).bytes);
     }
 
     /// Failed checks to show: every missing requirement, and the optional ones not dismissed.
@@ -1627,6 +1657,7 @@ impl Session {
                     });
                 }
                 self.result = Some(*r);
+                self.prune_cache();
                 self.done_job("Mux and verification");
                 return Some(Update::Muxed);
             }
@@ -1672,6 +1703,7 @@ impl Session {
                 };
                 let stage = self.stage.clone();
                 self.log(if cancelled { LogKind::Warn } else { LogKind::Normal }, stage);
+                self.prune_cache();
                 self.done_job(if cancelled { "Cancelled" } else { "Batch" });
                 return Some(Update::BatchDone);
             }
@@ -1680,6 +1712,13 @@ impl Session {
                     self.log(if c.required { LogKind::Bad } else { LogKind::Warn }, c.line());
                 }
                 self.install = v;
+            }
+            Msg::CachePruned(removed, now) => {
+                if removed.files > 0 {
+                    let line = format!("cache pruned: {} in {} files", report::size(removed.bytes), removed.files);
+                    self.log(LogKind::Dim, line);
+                }
+                self.cache_size = Some(now.bytes);
             }
             Msg::Failed(e) => {
                 self.phase = Phase::Idle;
@@ -1703,7 +1742,7 @@ impl Session {
 /// Audio level for a timeline lane: the analysis envelope (cached once analyzed) as `points`
 /// peaks scaled between the 5th and 99.5th percentile, and the file's duration in the envelope.
 pub fn level(tools: &Tools, media: &MediaInfo, track: usize, points: usize) -> Option<(Vec<f32>, f64)> {
-    let cache = decode::default_cache_dir();
+    let cache = crate::cache::dir();
     let env = decode::envelope(
         tools,
         &media.path,
