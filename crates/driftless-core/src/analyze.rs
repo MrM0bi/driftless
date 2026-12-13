@@ -108,7 +108,7 @@ impl Default for AnalyzeOptions {
             min_r: 0.25,
             min_ratio: 1.15,
             tolerance: 0.03,
-            cache_dir: decode::default_cache_dir(),
+            cache_dir: crate::cache::dir(),
             video_gaps: true,
             seg: SegmentOptions::default(),
         }

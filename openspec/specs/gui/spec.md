@@ -146,3 +146,12 @@ screenshots it while running, when done and with the drift graphs open, then clo
 #### Scenario: Smoke run
 - **WHEN** `DRIFTLESS_GUI_SMOKE=dir driftless-gui TARGET DONOR...` runs
 - **THEN** dir contains the screenshots and the log, and the process exits 0
+
+### Requirement: Clearing the envelope cache
+
+The log panel SHALL show the envelope cache's size and a "Clear cache" button, disabled while a job
+runs. Clearing SHALL delete every cache entry, log what it freed and update the size shown.
+
+#### Scenario: Clear from the GUI
+- **WHEN** the user opens the log and clicks "Clear cache" with no job running
+- **THEN** the cache is emptied, the log says how much was freed and the size reads 0 MB

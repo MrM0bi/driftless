@@ -39,10 +39,13 @@ target_time = donor_time / speed + offset(segment)
   dialogue scenes while energy transients of the shared M&E stem still line up.
 - Detrending (subtract a centred moving average: 250 ms fine, 500 ms coarse) removes level and mix
   differences, leaving transients.
-- Envelopes are cached (`<cache dir>/driftless/env-<hash>.f32`, the side as `side-<hash>.f32`, empty
-  when the track has no usable side; keyed on path, size, mtime, track and
-  envelope version). Decoding a 2 h UHD file over a network mount takes 40-140 s; the cache makes
-  re-runs and the verification's target decode free. `--no-cache` disables it.
+- Envelopes are cached (`<cache dir>/driftless/cache/env-<hash>.f32`, the side as
+  `side-<hash>.f32`, empty when the track has no usable side; keyed on path, size, mtime, track,
+  trimmed priming and envelope version). Decoding a 2 h UHD file over a network mount takes
+  40-140 s; the cache makes re-runs, re-segmenting, the timeline levels and the verification's
+  target decode free. A hit sets the files' mtime, so the mtime is the last use; the cache drops
+  entries unused for 7 days and keeps under 2 GB, least recently used first (`cache.rs`; when it
+  runs: `docs/cli.md`). `--no-cache` disables it.
 
 ## 2. Coarse search (speed + rough offset)
 

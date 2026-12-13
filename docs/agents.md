@@ -25,7 +25,7 @@ The `doctor` tool says what is missing.
 
 | Tool | Kind | What |
 |------|------|------|
-| `doctor` | instant | is ffmpeg/ffprobe (with the needed encoders) and mkvmerge installed; download links for what is missing |
+| `doctor` | instant | is ffmpeg/ffprobe (with the needed encoders) and mkvmerge installed; download links for what is missing; the envelope cache's size |
 | `find_media {dir}` | instant | media files in a folder, with sizes |
 | `probe {path}` | instant | tracks (codec, channels, language, title, default, bitrate), duration |
 | `analyze {target, donors, json?, options?}` | job | speed, offset curve, segments, gaps, warnings, plan with codecs and sizes; writes nothing |

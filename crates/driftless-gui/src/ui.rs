@@ -46,7 +46,10 @@ pub fn draw(ctx: &egui::Context, app: &mut App) {
             .resizable(true)
             .default_height(170.0)
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(10).stroke(Stroke::new(1.0_f32, theme::LINE)))
-            .show(ctx, |ui| log(ui, app));
+            .show(ctx, |ui| {
+                cache_row(ui, app);
+                log(ui, app);
+            });
     }
     let screen = ctx.screen_rect();
     // New ids: sizes remembered from older layouts must not override the new defaults.
@@ -806,6 +809,23 @@ fn notices(ui: &mut egui::Ui, app: &mut App) {
     if let Some(n) = hide {
         app.hide_check(&n);
     }
+}
+
+/// The envelope cache's size and a button to empty it, above the log.
+fn cache_row(ui: &mut egui::Ui, app: &mut App) {
+    let Some(bytes) = app.cache_size else { return };
+    ui.horizontal(|ui| {
+        let text = format!("Envelope cache: {}", driftless_core::report::size(bytes));
+        ui.label(RichText::new(text).size(12.0).color(theme::MUTED)).on_hover_text(
+            "Decoded audio levels the analysis reuses. Entries unused for 7 days are deleted \
+             automatically, and the cache is kept under 2 GB.",
+        );
+        let clear = ui.add_enabled(!app.busy() && bytes > 0, egui::Button::new("Clear cache").small());
+        if clear.clicked() {
+            app.clear_cache();
+        }
+    });
+    ui.add_space(4.0);
 }
 
 fn log(ui: &mut egui::Ui, app: &App) {

@@ -12,8 +12,8 @@ use driftless_core::plan::{
     ALL_TRACKS, DefaultAudio, DonorOptions, Kind, MuxTweaks, Muxer, Source, TrackId, TrackNames, parse_list,
 };
 use driftless_core::verify::Verdict;
-use driftless_core::{Analysis, Codec, Event, MediaInfo, Plan, PlanOptions, Progress, Rational, Tools, decode, probe};
-use driftless_core::{report, verify};
+use driftless_core::{Analysis, Codec, Event, MediaInfo, Plan, PlanOptions, Progress, Rational, Tools, probe};
+use driftless_core::{cache, report, verify};
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -120,6 +120,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// The envelope cache (decoded audio levels the analysis reuses; pruned automatically).
+    Cache {
+        #[command(subcommand)]
+        action: CacheCmd,
+    },
     /// Model Context Protocol server on stdin/stdout, so AI agents can probe, analyze, mux and verify
     /// (`claude mcp add driftless -- driftless mcp`; docs/agents.md).
     Mcp,
@@ -127,6 +132,15 @@ enum Cmd {
     Tui {
         /// The release whose video is kept, then one or more donors.
         files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    /// Delete every cached envelope.
+    Clear {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -379,11 +393,12 @@ impl Out for Term {
 
 /// `driftless TARGET DONOR... [options]` means `driftless mux ...`; a single file opens the TUI with it.
 fn with_default_command(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    const COMMANDS: &[&str] = &["analyze", "mux", "verify", "batch", "doctor", "mcp", "tui", "help"];
     let first = args.iter().skip(1).position(|a| !matches!(a.to_str(), Some("-q" | "--quiet"))).map(|k| k + 1);
     let Some(k) = first else { return args };
     let a = args[k].to_string_lossy();
-    if a.starts_with('-') || COMMANDS.contains(&a.as_ref()) {
+    // The subcommands as clap knows them, so a new one is never taken for a file.
+    let command = <Cli as clap::CommandFactory>::command();
+    if a.starts_with('-') || a == "help" || command.get_subcommands().any(|c| c.get_name() == a) {
         return args;
     }
     let cmd = if args.len() == k + 1 { "tui" } else { "mux" };
@@ -472,7 +487,7 @@ fn analyze_opts(c: &AnalysisOpts, t: &TrackOpts, donor: usize) -> Result<Analyze
         probe_window: c.window,
         min_r: c.min_confidence,
         seg,
-        cache_dir: if c.no_cache { None } else { decode::default_cache_dir() },
+        cache_dir: if c.no_cache { None } else { cache::dir() },
         ..AnalyzeOptions::default()
     })
 }
@@ -677,6 +692,30 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
         }
         return Ok(if checks.iter().any(|c| c.required && !c.ok) { 1 } else { 0 });
     }
+    if let Cmd::Cache { action: CacheCmd::Clear { json } } = cmd {
+        let removed = cache::dir().map(|d| cache::clear(&d)).unwrap_or_default();
+        if json {
+            term.line(&serde_json::to_string_pretty(&removed)?);
+        } else {
+            term.line(&format!("cache cleared: {} in {} files", report::size(removed.bytes), removed.files));
+        }
+        return Ok(0);
+    }
+    let uses_cache = match &cmd {
+        Cmd::Analyze { common, .. } | Cmd::Mux { common, .. } => !common.an.no_cache,
+        Cmd::Batch { an, dry_run, .. } => !an.no_cache && !dry_run,
+        _ => true,
+    };
+    let r = run_tool(cmd, term);
+    if uses_cache {
+        if let Some(d) = cache::dir() {
+            cache::prune(&d);
+        }
+    }
+    r
+}
+
+fn run_tool(cmd: Cmd, term: &dyn Out) -> Result<i32> {
     let tools = Tools::locate()?;
     match cmd {
         Cmd::Analyze { common, track, json } => {
@@ -706,7 +745,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
                 keep_failed: out.keep_failed,
                 force: out.force,
                 integrity: out.integrity,
-                cache_dir: if common.an.no_cache { None } else { decode::default_cache_dir() },
+                cache_dir: if common.an.no_cache { None } else { cache::dir() },
             };
             let (t, donors) = analyze_all(&tools, &common.target, &common.donors, &common.an, &track, term)?;
             let plan = build_plan(&t, &donors, popts)?;
@@ -753,15 +792,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
                 }],
                 new_subs: vec![],
             };
-            let v = verify::verify(
-                &tools,
-                &output,
-                &t,
-                &exp,
-                threshold_ms,
-                decode::default_cache_dir().as_deref(),
-                term.progress(),
-            )?;
+            let v = verify::verify(&tools, &output, &t, &exp, threshold_ms, cache::dir().as_deref(), term.progress())?;
             term.done();
             if json {
                 term.line(&serde_json::to_string_pretty(&v)?);
@@ -774,7 +805,7 @@ pub(crate) fn run(cmd: Cmd, term: &dyn Out) -> Result<i32> {
         Cmd::Batch { targets, donor_dirs, out_dir, dry_run, an, track, out } => {
             batch(&tools, &targets, &donor_dirs, out_dir.as_deref(), dry_run, &an, &track, &out, term)
         }
-        Cmd::Tui { .. } | Cmd::Mcp | Cmd::Doctor { .. } => unreachable!("handled above"),
+        Cmd::Tui { .. } | Cmd::Mcp | Cmd::Doctor { .. } | Cmd::Cache { .. } => unreachable!("handled above"),
     }
 }
 
@@ -807,7 +838,7 @@ fn batch(
             keep_failed: out.keep_failed,
             force: out.force,
             integrity: out.integrity,
-            cache_dir: if an.no_cache { None } else { decode::default_cache_dir() },
+            cache_dir: if an.no_cache { None } else { cache::dir() },
         },
         out_dir: out_dir.map(PathBuf::from),
         dry_run,
@@ -871,6 +902,8 @@ mod tests {
         assert_eq!(expand(&["dl"]), ["dl"]);
         assert_eq!(expand(&["dl", "analyze", "t.mkv", "d.mp4"]), ["dl", "analyze", "t.mkv", "d.mp4"]);
         assert_eq!(expand(&["dl", "--help"]), ["dl", "--help"]);
+        assert_eq!(expand(&["dl", "cache", "clear"]), ["dl", "cache", "clear"]);
+        assert_eq!(expand(&["dl", "help"]), ["dl", "help"]);
         let cli = Cli::try_parse_from(expand(&["dl", "t.mkv", "d.mp4", "--codec", "eac3"])).unwrap();
         assert!(matches!(cli.cmd, Some(Cmd::Mux { .. })));
     }

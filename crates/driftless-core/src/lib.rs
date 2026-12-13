@@ -9,6 +9,7 @@ pub const VERSION: &str = env!("DRIFTLESS_VERSION");
 
 pub mod analyze;
 pub mod batch;
+pub mod cache;
 pub mod decode;
 pub mod features;
 pub mod fit;
